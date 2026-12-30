@@ -1,0 +1,95 @@
+[
+  {
+    "name": "Sign in and create a private coaching profile",
+    "sanity": true,
+    "viewport": "desktop",
+    "covers": [
+      "authentication",
+      "first-run onboarding",
+      "profile create and read",
+      "private profile ownership"
+    ],
+    "description": "Verifies a signed-in user can create a baseline profile and see it on the profile screen.",
+    "steps": [
+      "Sign in using the app sign-in control",
+      "Complete onboarding name, city, goal and experience fields",
+      "Save the personal plan",
+      "Open My profile"
+    ],
+    "expected": "The saved personal coaching profile is displayed with the chosen goal and city."
+  },
+  {
+    "name": "Record and retain body development",
+    "viewport": "desktop",
+    "covers": [
+      "progress entry validation",
+      "measurement and strength logging",
+      "user-scoped progress persistence"
+    ],
+    "description": "Verifies a user can record progress and see the entry in their personal timeline after revisiting the page.",
+    "steps": [
+      "Open Body progress",
+      "Add a waist measurement with a numeric value",
+      "Save the progress entry",
+      "Refresh and return to Body progress"
+    ],
+    "expected": "The waist measurement remains visible in the signed-in user's recent progress timeline."
+  },
+  {
+    "name": "Use weather-aware wellness guidance on a phone",
+    "viewport": "mobile",
+    "covers": [
+      "responsive mobile navigation",
+      "local weather lookup",
+      "weather-aware wellness screen"
+    ],
+    "description": "Verifies the mobile wellness screen and navigation remain usable at phone width.",
+    "steps": [
+      "Sign in and complete a profile with a valid city",
+      "Open the navigation drawer",
+      "Choose Wellness",
+      "Wait for local weather conditions to load"
+    ],
+    "expected": "The Wellness page fits the phone viewport without horizontal scrolling and displays the weather result."
+  },
+  {
+    "name": "Handle missing profile input safely",
+    "viewport": "mobile",
+    "covers": [
+      "profile validation",
+      "invalid profile write guardrail",
+      "optional baseline measurements"
+    ],
+    "description": "Verifies required profile fields are validated while optional measurements do not block onboarding.",
+    "steps": [
+      "Open onboarding",
+      "Leave name empty and submit",
+      "Enter a name and save without measurements"
+    ],
+    "expected": "Empty name is rejected with a visible message, then the profile saves with blank optional measurements."
+  },
+  {
+    "name": "View in-app exercise previews and complete a guided routine",
+    "viewport": "mobile",
+    "covers": [
+      "in-app animated exercise previews",
+      "no external exercise-video navigation",
+      "responsive tablet and phone training layout",
+      "per-routine muscle illustrations",
+      "per-rep interval timer",
+      "individual routine completion",
+      "final workout completion gate",
+      "in-app music recommendations"
+    ],
+    "description": "Verifies exercise demonstrations remain inside the app and the training layout adapts to a phone viewport.",
+    "steps": [
+      "Sign in and open My training",
+      "Play and pause the in-app movement preview",
+      "Inspect the muscle-focus illustration",
+      "Start a rep timer and confirm its countdown advances",
+      "Mark each routine complete individually",
+      "Confirm the final workout action unlocks only after all routines are checked"
+    ],
+    "expected": "The animated movement preview plays and pauses in-app, no exercise link navigates away, the phone layout has no horizontal overflow, and final completion unlocks after all routines are marked."
+  }
+]
