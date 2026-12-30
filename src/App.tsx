@@ -6,7 +6,6 @@ import ProgrammesView from './components/ProgrammesView';
 import MembershipView, {
   type EntitlementSnapshot,
 } from './components/MembershipView';
-import WorkoutSoundtrack from './components/WorkoutSoundtrack';
 import {
   getDefaultProgramme,
   type FitnessLevel,
@@ -46,6 +45,7 @@ import {
   Play,
   Pause,
   RotateCcw,
+  Music2,
   CheckCircle2,
   MessageCircle,
   LayoutGrid,
@@ -977,10 +977,15 @@ export default function App() {
                     ))}
                     <button className="outline full" onClick={() => setPage('programmes')}>Switch programme</button>
                   </section>
-                  <WorkoutSoundtrack
-                    category={activeProgramme.category}
-                    level={activeLevel}
-                  />
+                  <section className="panel music-panel">
+                    <div className="music-title"><Music2 /><small>TRAINING SOUNDTRACK</small></div>
+                    <h3>Find your workout rhythm.</h3>
+                    <p className="muted">Choose a soundtrack mood for each part of your session. These are in-app suggestions; external playback is not connected yet.</p>
+                    <div className="music-choice"><b>Upbeat pop</b><span>Warm-up · steady movement</span></div>
+                    <div className="music-choice"><b>Afrobeats energy</b><span>Full-body strength · feel-good pace</span></div>
+                    <div className="music-choice"><b>Hip-hop focus</b><span>Strength sets · confident rhythm</span></div>
+                    <div className="music-choice"><b>Lo-fi calm</b><span>Cool-down · stretching and breathing</span></div>
+                  </section>
                   <button className="finish-workout" disabled={completedExercises.length !== routine.length || sessionLogged} onClick={async () => {
                     await log('workout', activeProgramme.title, `${activeLevel} · ${activeProgramme.durationMinutes} min`);
                     setSessionLogged(true);
