@@ -1,0 +1,6 @@
+{
+  "name": "Stay Fit — Your Personal Coach",
+  "description": "Personal home training, progress tracking, weather-aware wellness guidance, and live AI coaching chat.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

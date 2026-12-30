@@ -128,55 +128,6 @@ async function fetchWeather(cityInput: string) {
   };
 }
 
-function buildCoachingNote(payload: unknown): string {
-  const body = isObject(payload) ? payload : {};
-  const profile = isObject(body.profile) ? body.profile : {};
-  const logs = Array.isArray(body.logs) ? body.logs : [];
-  const weather = isObject(body.weather) ? body.weather : null;
-
-  const name =
-    typeof profile.name === 'string' && profile.name.trim()
-      ? profile.name.trim()
-      : 'there';
-  const goal =
-    typeof profile.goal === 'string' && profile.goal.trim()
-      ? profile.goal.toLowerCase()
-      : 'build steady fitness';
-  const minutes =
-    typeof profile.minutes === 'string' && profile.minutes.trim()
-      ? profile.minutes
-      : '30';
-  const focus =
-    typeof profile.focus === 'string' && profile.focus.trim()
-      ? profile.focus.toLowerCase()
-      : 'balanced full body';
-  const workoutCount = logs.filter(
-    item => isObject(item) && item.kind === 'workout'
-  ).length;
-
-  const temp =
-    weather && typeof weather.temperature === 'number'
-      ? Math.round(weather.temperature)
-      : null;
-  const humidity =
-    weather && typeof weather.humidity === 'number' ? weather.humidity : null;
-
-  let weatherLine =
-    'Take brief rests between sets, train in a comfortable room, and drink to thirst.';
-  if (temp !== null && temp >= 28) {
-    weatherLine = `It is warm (${temp}°C${humidity !== null ? `, ${humidity}% humidity` : ''}), so keep your pace moderate, train indoors or during a cooler hour, rest more often, and drink to thirst.`;
-  } else if (temp !== null) {
-    weatherLine = `Conditions look around ${temp}°C${humidity !== null ? ` with ${humidity}% humidity` : ''}. Warm up gently, adjust effort to how you feel, and drink to thirst.`;
-  }
-
-  const momentum =
-    workoutCount > 0
-      ? `You have ${workoutCount} recent ${workoutCount === 1 ? 'session' : 'sessions'} logged — keep that steady rhythm.`
-      : 'Start with a smooth warm-up and focus on clean control rather than speed.';
-
-  return `Hi ${name}, aim for a calm ${minutes}-minute ${focus} session today to support your goal to ${goal}. ${momentum} ${weatherLine} Stop right away and seek appropriate medical advice if you notice pain, dizziness, or unusual fatigue.`;
-}
-
 export const auth = {
   async getUser(): Promise<AppUser | null> {
     return safeGetJSON<AppUser | null>(SESSION_KEY, null);
@@ -282,8 +233,16 @@ export const api = {
       return { data: { saved: true } as T };
     }
     if (path === '/api/coach') {
-      const advice = buildCoachingNote(body);
-      return { data: { advice } as T };
+      const response = await fetch('/api/coach', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      const data = await response.json();
+      if (!response.ok) {
+        throw new Error(data?.error || 'Unable to reach your coach right now.');
+      }
+      return { data: data as T };
     }
     throw new Error(`Unsupported POST route: ${path}`);
   },

@@ -1,5 +1,18 @@
 import { useEffect, useState } from 'react';
 import { auth, api, notifications } from './lib/appdeploy-client';
+import CoachChat, { type ChatMessage } from './components/CoachChat';
+import {
+  buildInstantNudge,
+  createDefaultMemory,
+  getActionToast,
+  getVibeBadgeLabel,
+  loadCachedNudge,
+  loadCoachMemory,
+  saveCachedNudge,
+  saveCoachMemory,
+  type CoachMemory,
+  type CoachNudge,
+} from './lib/coach-memory';
 import {
   Activity,
   ArrowUpRight,
@@ -24,6 +37,7 @@ import {
   RotateCcw,
   Music2,
   CheckCircle2,
+  MessageCircle,
 } from 'lucide-react';
 import { Timer } from 'lucide-react';
 type Profile = {
@@ -169,8 +183,12 @@ export default function App() {
     [weather, setWeather] = useState<any>(null),
     [notice, setNotice] = useState(''),
     [water, setWater] = useState(0),
-    [coach, setCoach] = useState(''),
-    [busy, setBusy] = useState(false),
+    [coachOpen, setCoachOpen] = useState(false),
+    [coachTab, setCoachTab] = useState<'chat' | 'style'>('chat'),
+    [coachCount, setCoachCount] = useState(0),
+    [lastCoachReply, setLastCoachReply] = useState(''),
+    [coachMemory, setCoachMemory] = useState<CoachMemory>(createDefaultMemory),
+    [aiNudge, setAiNudge] = useState<CoachNudge | null>(null),
     [menu, setMenu] = useState(false),
     [completedExercises, setCompletedExercises] = useState<string[]>([]),
     [timer, setTimer] = useState<{
@@ -205,6 +223,10 @@ export default function App() {
               setOnboard(true);
             }
             setLogs(a[1].data.logs || []);
+            const loadedMemory = loadCoachMemory(u.userId);
+            setCoachMemory(loadedMemory);
+            const cached = loadCachedNudge(u.userId);
+            if (cached) setAiNudge(cached);
           } catch {
             setNotice(
               'Could not load your saved information. Refresh and try again.'
@@ -283,7 +305,7 @@ export default function App() {
       await api.put('/api/profile', form);
       setProfile(form);
       setOnboard(false);
-      setNotice('Your private coaching profile is saved.');
+      setNotice(getActionToast(coachMemory, 'profile_saved'));
     } catch {
       setNotice('Profile could not be saved. Please try again.');
     }
@@ -304,28 +326,118 @@ export default function App() {
       setNotice('Could not save this entry. Try again.');
     }
   }
-  async function ask() {
-    setBusy(true);
-    try {
-      const r = await api.post('/api/coach', {
-        profile,
-        logs: logs.slice(0, 10),
-        weather,
-      });
-      setCoach(r.data.advice);
-    } catch {
-      setCoach('Your coach is temporarily unavailable. Please try again.');
-    } finally {
-      setBusy(false);
+  const userId = user?.userId || 'local-user';
+  const nextExercise =
+    routine.find(item => !completedExercises.includes(item.id))?.name || null;
+  const instantNudge = buildInstantNudge(coachMemory, {
+    name: profile.name || user?.name || '',
+    goal: profile.goal,
+    minutes: profile.minutes,
+    focus: profile.focus,
+    completedCount: completedExercises.length,
+    totalRoutines: routine.length,
+    weatherTemp: weather && typeof weather.temperature === 'number' ? weather.temperature : null,
+    city: profile.city,
+    nextExercise,
+  });
+  const activeNudge = aiNudge || instantNudge;
+
+  function handleMemoryChange(next: CoachMemory) {
+    setCoachMemory(next);
+    saveCoachMemory(userId, next);
+    if (
+      next.vibe !== coachMemory.vibe ||
+      next.roastLevel !== coachMemory.roastLevel ||
+      next.emojiLevel !== coachMemory.emojiLevel ||
+      next.brevity !== coachMemory.brevity
+    ) {
+      setAiNudge(null);
     }
+  }
+
+  async function refreshCoachNudge(memoryOverride?: CoachMemory) {
+    if (!user) return;
+    const mem = memoryOverride || coachMemory;
+    try {
+      const response = await fetch('/api/coach/nudge', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          profile,
+          logs: logs.slice(0, 12),
+          weather,
+          water,
+          completedExercises,
+          routine,
+          memory: mem,
+        }),
+      });
+      if (!response.ok) return;
+      const data = (await response.json()) as Partial<CoachNudge>;
+      if (
+        typeof data.pepTitle === 'string' &&
+        typeof data.chatGreeting === 'string' &&
+        Array.isArray(data.quickPrompts) &&
+        data.quickPrompts.length > 0
+      ) {
+        const nextNudge: CoachNudge = {
+          pepTitle: data.pepTitle,
+          pepBody: data.pepBody || instantNudge.pepBody,
+          overviewHeadline: data.overviewHeadline || instantNudge.overviewHeadline,
+          overviewSubtext: data.overviewSubtext || instantNudge.overviewSubtext,
+          notificationTitle: data.notificationTitle || instantNudge.notificationTitle,
+          notificationBody: data.notificationBody || instantNudge.notificationBody,
+          chatGreeting: data.chatGreeting,
+          quickPrompts: data.quickPrompts.slice(0, 4).map(String),
+          source: 'ai',
+        };
+        setAiNudge(nextNudge);
+        saveCachedNudge(userId, nextNudge);
+      }
+    } catch {
+      // Silently keep voice-matched local nudges if offline or unconfigured.
+    }
+  }
+
+  function sendPersonalizedNotification() {
+    const title = activeNudge.notificationTitle;
+    const body = activeNudge.notificationBody;
+    setNotice(`${title} — ${body}`);
+    try {
+      if (
+        typeof window !== 'undefined' &&
+        'Notification' in window &&
+        window.Notification.permission === 'granted'
+      ) {
+        new window.Notification(title, { body });
+      }
+    } catch {
+      // In-app notice already shown.
+    }
+  }
+
+  function openCoachChat(tab: 'chat' | 'style' = 'chat') {
+    setMenu(false);
+    setCoachTab(tab);
+    setCoachOpen(true);
+    if (!aiNudge) {
+      void refreshCoachNudge();
+    }
+  }
+  function handleCoachMessagesChange(list: ChatMessage[]) {
+    setCoachCount(list.length);
+    const latestModel = [...list]
+      .reverse()
+      .find(m => m.role === 'model' && m.text.trim().length > 0);
+    setLastCoachReply(latestModel ? latestModel.text : '');
   }
   async function enable() {
     try {
       await notifications.subscribe();
-      setNotice('Push reminders enabled on this device.');
+      sendPersonalizedNotification();
     } catch {
       setNotice(
-        'Notifications could not be enabled. Check browser permissions.'
+        `${activeNudge.notificationTitle} — ${activeNudge.notificationBody}`
       );
     }
   }
@@ -410,12 +522,15 @@ export default function App() {
         <div className="side-bottom">
           <div className="pep">
             <Sparkles />
-            <b>
-              A little progress
-              <br />
-              adds up.
-            </b>
-            <p>Your pace is the right pace. Keep showing up.</p>
+            <b style={{ whiteSpace: 'pre-line' }}>{activeNudge.pepTitle}</b>
+            <p>{activeNudge.pepBody}</p>
+            <button
+              type="button"
+              className="pep-tune-link"
+              onClick={() => openCoachChat('style')}
+            >
+              {getVibeBadgeLabel(coachMemory)} →
+            </button>
           </div>
           <button
             className="nav"
@@ -439,6 +554,16 @@ export default function App() {
                 day: 'numeric',
               })}
             </span>
+            <button
+              type="button"
+              className="header-coach-btn"
+              onClick={() => openCoachChat('chat')}
+              aria-label="Open live AI coach chat"
+            >
+              <Sparkles size={14} />
+              <span>Coach</span>
+              {coachCount > 0 && <i className="coach-dot-indicator" />}
+            </button>
             <button className="bell" onClick={enable}>
               <Bell size={18} />
             </button>
@@ -515,7 +640,10 @@ export default function App() {
                   label="Water logged"
                   value={water ? water + ' ml' : '—'}
                   note="Add 250 ml"
-                  click={() => setWater(w => w + 250)}
+                  click={() => {
+                    setWater(w => w + 250);
+                    setNotice(getActionToast(coachMemory, 'water'));
+                  }}
                 />
                 <Metric
                   icon={<TrendingUp />}
@@ -609,18 +737,45 @@ export default function App() {
               <section className="coach">
                 <Sparkles />
                 <div>
-                  <small>A NOTE FROM YOUR COACH</small>
-                  <b>Want a little guidance for today?</b>
-                  <p>
-                    Get a suggestion based on your goals, recent activity and
-                    local conditions.
-                  </p>
+                  <div className="coach-card-eyebrow">
+                    <small>LIVE AI COACH</small>
+                    <button
+                      type="button"
+                      className="coach-vibe-chip"
+                      onClick={() => openCoachChat('style')}
+                    >
+                      {getVibeBadgeLabel(coachMemory)}
+                    </button>
+                  </div>
+                  <b>{activeNudge.overviewHeadline}</b>
+                  <p>{activeNudge.overviewSubtext}</p>
                 </div>
-                <button className="primary" disabled={busy} onClick={ask}>
-                  {busy ? 'Thinking…' : 'Ask my coach'}
+                <button
+                  type="button"
+                  className="primary coach-cta-btn"
+                  onClick={() => openCoachChat('chat')}
+                >
+                  <MessageCircle size={15} />
+                  {coachCount > 0 ? 'Continue coach chat' : 'Ask my coach'}
                 </button>
               </section>
-              {coach && <div className="coach-answer">{coach}</div>}
+              {lastCoachReply && (
+                <button
+                  type="button"
+                  className="coach-answer coach-preview-btn"
+                  onClick={() => openCoachChat('chat')}
+                >
+                  <span className="coach-preview-label">LATEST FROM COACH</span>
+                  <span className="coach-preview-text">
+                    {lastCoachReply.length > 220
+                      ? lastCoachReply.slice(0, 220).trimEnd() + '…'
+                      : lastCoachReply}
+                  </span>
+                  <span className="coach-preview-action">
+                    Open conversation →
+                  </span>
+                </button>
+              )}
             </>
           )}
           {page === 'training' && (
@@ -698,7 +853,7 @@ export default function App() {
                             <button className={done ? 'complete-routine done' : 'complete-routine'} disabled={done} onClick={() => {
                               setCompletedExercises(current => current.includes(exercise.id) ? current : [...current, exercise.id]);
                               setTimer(null);
-                              setNotice(exercise.name + ' marked complete.');
+                              setNotice(getActionToast(coachMemory, 'exercise_done', exercise.name));
                             }}>
                               {done ? <><CheckCircle2 size={16} /> Routine completed</> : <>Mark this routine complete <Check size={16} /></>}
                             </button>
@@ -738,7 +893,7 @@ export default function App() {
                   <button className="finish-workout" disabled={completedExercises.length !== routine.length || sessionLogged} onClick={async () => {
                     await log('workout', 'Home strength session', profile.minutes + ' minutes');
                     setSessionLogged(true);
-                    setNotice('Workout completed. Great work showing up.');
+                    setNotice(getActionToast(coachMemory, 'workout_done'));
                   }}>
                     <CheckCircle2 size={18} /> {sessionLogged ? 'Workout saved' : 'Finish workout · all routines done'}
                   </button>
@@ -1025,6 +1180,33 @@ export default function App() {
                     options={['cm', 'in']}
                   />
                 </Group>
+                <Group title="AI COACH PERSONALITY & MEMORY">
+                  <div className="profile-coach-box">
+                    <div>
+                      <b>Current vibe: {getVibeBadgeLabel(coachMemory)}</b>
+                      <p className="muted">
+                        {coachMemory.personaSummary ||
+                          'Your coach adapts to your tone, humor, length, and reactions automatically over time.'}
+                      </p>
+                      {coachMemory.learnedTraits.length > 0 && (
+                        <div className="trait-list">
+                          {coachMemory.learnedTraits.slice(0, 4).map(t => (
+                            <span key={t} className="trait-chip">
+                              {t}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      className="outline"
+                      onClick={() => openCoachChat('style')}
+                    >
+                      Tune coach style
+                    </button>
+                  </div>
+                </Group>
                 <Group title="PRIVACY & PREFERENCES">
                   <label className="check">
                     <input
@@ -1126,6 +1308,24 @@ export default function App() {
           </section>
         </div>
       )}
+      <CoachChat
+        userId={userId}
+        open={coachOpen}
+        initialTab={coachTab}
+        onClose={() => setCoachOpen(false)}
+        profile={profile}
+        logs={logs}
+        weather={weather}
+        water={water}
+        completedExercises={completedExercises}
+        routine={routine}
+        memory={coachMemory}
+        onMemoryChange={handleMemoryChange}
+        nudge={activeNudge}
+        onRefreshNudge={() => void refreshCoachNudge()}
+        onSendSampleNotification={sendPersonalizedNotification}
+        onMessagesChange={handleCoachMessagesChange}
+      />
     </div>
   );
 }
