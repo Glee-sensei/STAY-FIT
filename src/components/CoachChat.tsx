@@ -201,6 +201,8 @@ export default function CoachChat({
   onRefreshNudge,
   onSendSampleNotification,
   onMessagesChange,
+  coachQuota,
+  onQuotaChange,
 }: {
   userId: string;
   open: boolean;
@@ -218,6 +220,8 @@ export default function CoachChat({
   onRefreshNudge: () => void;
   onSendSampleNotification: () => void;
   onMessagesChange?: (messages: ChatMessage[]) => void;
+  coachQuota?: { used: number; limit: number; remaining: number; tier: string } | null;
+  onQuotaChange?: () => void;
 }) {
   const [messages, setMessages] = useState<ChatMessage[]>(() =>
     loadSavedMessages(userId)
@@ -301,7 +305,10 @@ export default function CoachChat({
     try {
       const response = await fetch('/api/coach/learn', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'x-stayfit-user': userId,
+        },
         body: JSON.stringify({
           messages: snapshotMessages
             .filter(m => !m.error && m.text.trim().length > 0)
@@ -453,7 +460,10 @@ export default function CoachChat({
     try {
       const response = await fetch('/api/coach/chat', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'x-stayfit-user': userId,
+        },
         body: JSON.stringify({
           message: text,
           history: isRetry ? priorHistory.slice(0, -1) : priorHistory,
@@ -528,15 +538,18 @@ export default function CoachChat({
           prev.filter(m => m.id !== modelMsgId || m.text.trim().length > 0)
         );
         setErrorText(streamError);
-      } else if (
-        accumulatedReply.trim() &&
-        activeMemory.autoLearn &&
-        activeMemory.totalMessages % 3 === 0
-      ) {
-        const snapshot = nextList.map(m =>
-          m.id === modelMsgId ? { ...m, text: accumulatedReply } : m
-        );
-        void runBackgroundLearning(snapshot, activeMemory);
+      } else {
+        onQuotaChange?.();
+        if (
+          accumulatedReply.trim() &&
+          activeMemory.autoLearn &&
+          activeMemory.totalMessages % 3 === 0
+        ) {
+          const snapshot = nextList.map(m =>
+            m.id === modelMsgId ? { ...m, text: accumulatedReply } : m
+          );
+          void runBackgroundLearning(snapshot, activeMemory);
+        }
       }
     } catch (err) {
       if ((err as { name?: string })?.name === 'AbortError') {
@@ -1084,8 +1097,10 @@ export default function CoachChat({
                 )}
               </div>
               <small className="coach-disclaimer">
-                Roasting stays playful and never targets body weight, pain, or
-                health.
+                {coachQuota
+                  ? `${coachQuota.remaining} of ${coachQuota.limit} daily replies left (${coachQuota.tier}) · `
+                  : ''}
+                Zero-equipment home coaching · Never mocks body weight, pain, or health.
               </small>
             </footer>
           </>

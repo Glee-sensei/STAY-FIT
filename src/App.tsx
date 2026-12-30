@@ -1,6 +1,16 @@
 import { useEffect, useState } from 'react';
 import { auth, api, notifications } from './lib/appdeploy-client';
 import CoachChat, { type ChatMessage } from './components/CoachChat';
+import { ExerciseDemo, MuscleSketch } from './components/ExerciseMedia';
+import ProgrammesView from './components/ProgrammesView';
+import MembershipView, {
+  type EntitlementSnapshot,
+} from './components/MembershipView';
+import {
+  getDefaultProgramme,
+  type FitnessLevel,
+  type WorkoutProgramme,
+} from '../shared/programmes';
 import {
   buildInstantNudge,
   createDefaultMemory,
@@ -38,6 +48,11 @@ import {
   Music2,
   CheckCircle2,
   MessageCircle,
+  LayoutGrid,
+  Crown,
+  ChevronDown,
+  ChevronUp,
+  Lock,
 } from 'lucide-react';
 import { Timer } from 'lucide-react';
 type Profile = {
@@ -91,86 +106,18 @@ const initial: Profile = {
 };
 const nav = [
   ['overview', 'Overview', Activity],
+  ['programmes', 'Programmes', LayoutGrid],
   ['training', 'My training', Dumbbell],
   ['progress', 'Body progress', TrendingUp],
   ['wellness', 'Wellness', HeartPulse],
+  ['membership', 'Membership', Crown],
   ['profile', 'My profile', UserRound],
 ] as const;
 
-const routine = [
-  {
-    id: 'warmup',
-    name: 'Warm-up & mobility',
-    prescription: '4 min',
-    focus: 'Joints, shoulders, hips',
-    sets: 1,
-    reps: 1,
-    pace: 240,
-    cue: 'March gently in place, roll the shoulders and move the hips through a comfortable range.',
-    demo: 'dynamic full body warm up no equipment beginner',
-    muscles: 'Whole body preparation',
-  },
-  {
-    id: 'squat',
-    name: 'Bodyweight squat',
-    prescription: '3 × 10',
-    focus: 'Quads, glutes and core',
-    sets: 3,
-    reps: 10,
-    pace: 5,
-    cue: 'Keep your feet grounded, sit your hips back and lower only as far as you can control.',
-    demo: 'bodyweight squat exercise demonstration proper form',
-    muscles: 'Quadriceps and gluteal muscles',
-  },
-  {
-    id: 'pushup',
-    name: 'Incline push-up',
-    prescription: '3 × 8',
-    focus: 'Chest, shoulders and arms',
-    sets: 3,
-    reps: 8,
-    pace: 5,
-    cue: 'Use a stable wall or counter, keep your body in one line and lower with control.',
-    demo: 'incline push up wall counter beginner demonstration',
-    muscles: 'Chest, front shoulders and triceps',
-  },
-  {
-    id: 'bridge',
-    name: 'Glute bridge',
-    prescription: '3 × 12',
-    focus: 'Glutes and posterior chain',
-    sets: 3,
-    reps: 12,
-    pace: 5,
-    cue: 'Lie on your back with knees bent. Lift hips gently without arching your lower back.',
-    demo: 'glute bridge exercise demonstration proper form',
-    muscles: 'Gluteal muscles and hamstrings',
-  },
-  {
-    id: 'deadbug',
-    name: 'Dead bug',
-    prescription: '2 × 8 each side',
-    focus: 'Deep core control',
-    sets: 2,
-    reps: 8,
-    pace: 5,
-    cue: 'Move the opposite arm and leg slowly while keeping your lower back comfortably steady.',
-    demo: 'dead bug core exercise demonstration beginner',
-    muscles: 'Abdominal wall and deep core stabilisers',
-  },
-  {
-    id: 'cooldown',
-    name: 'Cool-down',
-    prescription: '4 min',
-    focus: 'Breathing and gentle mobility',
-    sets: 1,
-    reps: 1,
-    pace: 240,
-    cue: 'Walk slowly, breathe comfortably and use easy stretches without forcing range.',
-    demo: 'beginner post workout cool down stretches no equipment',
-    muscles: 'Whole body recovery',
-  },
-];
+function normalizeLevel(value: string): FitnessLevel {
+  if (value === 'Intermediate' || value === 'Advanced') return value;
+  return 'Beginner';
+}
 
 export default function App() {
   const [user, setUser] = useState<any>(null),
@@ -191,6 +138,14 @@ export default function App() {
     [aiNudge, setAiNudge] = useState<CoachNudge | null>(null),
     [menu, setMenu] = useState(false),
     [completedExercises, setCompletedExercises] = useState<string[]>([]),
+    [activeProgramme, setActiveProgramme] = useState<WorkoutProgramme>(
+      getDefaultProgramme
+    ),
+    [activeLevel, setActiveLevel] = useState<FitnessLevel>('Beginner'),
+    [expandedExerciseId, setExpandedExerciseId] = useState<string | null>(null),
+    [entitlements, setEntitlements] = useState<EntitlementSnapshot | null>(
+      null
+    ),
     [timer, setTimer] = useState<{
       exerciseId: string;
       secondsLeft: number;
@@ -200,6 +155,18 @@ export default function App() {
       finished: boolean;
     } | null>(null),
     [sessionLogged, setSessionLogged] = useState(false);
+
+  const routine = activeProgramme.exercises.map(ex => {
+    const rx = ex.prescriptionByLevel[activeLevel];
+    return {
+      ...ex,
+      prescription: rx.label,
+      sets: rx.sets,
+      reps: rx.reps,
+      pace: rx.pace,
+      restSeconds: rx.restSeconds,
+    };
+  });
   useEffect(() => {
     let live = true;
     auth
@@ -218,6 +185,7 @@ export default function App() {
               const p = { ...initial, ...a[0].data.profile };
               setProfile(p);
               setForm(p);
+              setActiveLevel(normalizeLevel(p.level));
             } else {
               setForm({ ...initial, name: u.name || '' });
               setOnboard(true);
@@ -227,6 +195,7 @@ export default function App() {
             setCoachMemory(loadedMemory);
             const cached = loadCachedNudge(u.userId);
             if (cached) setAiNudge(cached);
+            void loadEntitlements(u.userId);
           } catch {
             setNotice(
               'Could not load your saved information. Refresh and try again.'
@@ -280,7 +249,7 @@ export default function App() {
       });
     }, 1000);
     return () => window.clearInterval(interval);
-  }, [timer?.running, timer?.exerciseId]);
+  }, [timer?.running, timer?.exerciseId, activeProgramme.id, activeLevel]);
   useEffect(() => {
     if (user && profile.city) loadWeather();
   }, [user, profile.city]);
@@ -304,6 +273,7 @@ export default function App() {
     try {
       await api.put('/api/profile', form);
       setProfile(form);
+      setActiveLevel(normalizeLevel(form.level));
       setOnboard(false);
       setNotice(getActionToast(coachMemory, 'profile_saved'));
     } catch {
@@ -355,13 +325,44 @@ export default function App() {
     }
   }
 
+  async function loadEntitlements(uid?: string) {
+    const id = uid || user?.userId || 'local-user';
+    try {
+      const res = await fetch('/api/entitlements', {
+        headers: { 'x-stayfit-user': id },
+      });
+      if (!res.ok) return;
+      const data = (await res.json()) as EntitlementSnapshot;
+      setEntitlements(data);
+    } catch {
+      // Leave current entitlement state intact if request fails.
+    }
+  }
+
+  function handleStartProgramme(
+    programme: WorkoutProgramme,
+    level: FitnessLevel
+  ) {
+    setActiveProgramme(programme);
+    setActiveLevel(level);
+    setCompletedExercises([]);
+    setSessionLogged(false);
+    setTimer(null);
+    setExpandedExerciseId(null);
+    setPage('training');
+    setNotice(`${programme.title} loaded for ${level} level.`);
+  }
+
   async function refreshCoachNudge(memoryOverride?: CoachMemory) {
     if (!user) return;
     const mem = memoryOverride || coachMemory;
     try {
       const response = await fetch('/api/coach/nudge', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'x-stayfit-user': userId,
+        },
         body: JSON.stringify({
           profile,
           logs: logs.slice(0, 12),
@@ -665,24 +666,17 @@ export default function App() {
                   <div className="focus">
                     <Dumbbell />
                     <div>
-                      <b>{profile.focus}</b>
+                      <b>{activeProgramme.title}</b>
                       <span>
-                        {profile.minutes} minutes · No equipment needed
+                        {activeLevel} · {activeProgramme.durationMinutes} minutes · No equipment needed
                       </span>
                     </div>
                   </div>
-                  {[
-                    ['Warm-up & mobility', '4 min'],
-                    ['Bodyweight squat', '3 × 10'],
-                    ['Incline push-up', '3 × 8'],
-                    ['Glute bridge', '3 × 12'],
-                    ['Dead bug', '2 × 8'],
-                    ['Cool-down', '4 min'],
-                  ].map(x => (
-                    <div className="exercise" key={x[0]}>
-                      <span>✓</span>
-                      <b>{x[0]}</b>
-                      <strong>{x[1]}</strong>
+                  {routine.slice(0, 6).map(item => (
+                    <div className="exercise" key={item.id}>
+                      <span>{completedExercises.includes(item.id) ? '✓' : '○'}</span>
+                      <b>{item.name}</b>
+                      <strong>{item.prescription}</strong>
                     </div>
                   ))}
                   <button
@@ -778,20 +772,64 @@ export default function App() {
               )}
             </>
           )}
+          {page === 'programmes' && (
+            <ProgrammesView
+              userId={userId}
+              level={activeLevel}
+              activeProgrammeId={activeProgramme.id}
+              onStartProgramme={handleStartProgramme}
+              onOpenMembership={() => setPage('membership')}
+            />
+          )}
+          {page === 'membership' && (
+            <MembershipView
+              userId={userId}
+              entitlements={entitlements}
+              onRefreshEntitlements={() => void loadEntitlements(userId)}
+            />
+          )}
           {page === 'training' && (
             <>
               <Intro
-                small="YOUR TRAINING SPACE"
-                title="Move with purpose."
-                text="Watch the movement, learn the target muscles and work through each rep at a steady pace."
+                small={`${activeProgramme.category.toUpperCase()} · NO EQUIPMENT`}
+                title={activeProgramme.title}
+                text={activeProgramme.description}
               />
+              <div className="library-toolbar training-toolbar">
+                <div className="level-switch" aria-label="Select fitness level">
+                  {(['Beginner', 'Intermediate', 'Advanced'] as FitnessLevel[]).map(
+                    lvl => (
+                      <button
+                        key={lvl}
+                        type="button"
+                        className={
+                          activeLevel === lvl ? 'level-btn active' : 'level-btn'
+                        }
+                        onClick={() => {
+                          setActiveLevel(lvl);
+                          setTimer(null);
+                        }}
+                      >
+                        {lvl}
+                      </button>
+                    )
+                  )}
+                </div>
+                <button
+                  type="button"
+                  className="outline compact"
+                  onClick={() => setPage('programmes')}
+                >
+                  <LayoutGrid size={14} /> Browse 8 categories
+                </button>
+              </div>
               <div className="workout-progress">
                 <div>
-                  <small>SESSION CHECKLIST</small>
-                  <b>{completedExercises.length} of {routine.length} routines complete</b>
+                  <small>SESSION CHECKLIST · {activeLevel.toUpperCase()}</small>
+                  <b>{completedExercises.length} of {routine.length} exercises complete</b>
                 </div>
                 <div className="progress-track">
-                  <span style={{ width: (completedExercises.length / routine.length) * 100 + '%' }} />
+                  <span style={{ width: (completedExercises.length / Math.max(1, routine.length)) * 100 + '%' }} />
                 </div>
               </div>
               <div className="training-layout">
@@ -799,6 +837,7 @@ export default function App() {
                   {routine.map((exercise, index) => {
                     const done = completedExercises.includes(exercise.id);
                     const activeTimer = timer?.exerciseId === exercise.id ? timer : null;
+                    const expanded = expandedExerciseId === exercise.id;
                     const timerLabel = exercise.pace >= 60
                       ? Math.floor((activeTimer?.secondsLeft ?? exercise.pace) / 60) + ':' + String((activeTimer?.secondsLeft ?? exercise.pace) % 60).padStart(2, '0')
                       : (activeTimer?.secondsLeft ?? exercise.pace) + 's';
@@ -807,22 +846,85 @@ export default function App() {
                         <div className="routine-heading">
                           <span className="routine-number">{String(index + 1).padStart(2, '0')}</span>
                           <div className="routine-name">
+                            <div className="routine-title-meta">
+                              <span className={`phase-pill phase-${exercise.phase}`}>
+                                {exercise.phase}
+                              </span>
+                              <span className="rest-chip">
+                                {exercise.restSeconds > 0
+                                  ? `Rest ${exercise.restSeconds}s`
+                                  : 'Final cooldown'}
+                              </span>
+                            </div>
                             <h3>{exercise.name}</h3>
-                            <p>{exercise.focus} · {exercise.prescription}</p>
+                            <p>{exercise.purpose} · <strong>{exercise.prescription}</strong></p>
                           </div>
                           {done ? <CheckCircle2 className="done-icon" /> : <span className="routine-status">TO DO</span>}
                         </div>
                         <div className="routine-detail">
                           <div className="routine-media-column">
-                            <ExerciseDemo exerciseId={exercise.id} name={exercise.name} />
+                            <ExerciseDemo animation={exercise.animation} name={exercise.name} />
                             <div className="anatomy-panel">
-                              <MuscleSketch focus={exercise.id} />
-                              <small>ILLUSTRATIVE MUSCLE MAP · {exercise.muscles}</small>
+                              <MuscleSketch zone={exercise.muscleZone} />
+                              <small>TARGET MUSCLES · {exercise.muscles}</small>
                             </div>
                           </div>
                           <div className="routine-coaching">
-                            <b>How to move</b>
-                            <p>{exercise.cue}</p>
+                            <b>Step-by-step cue</b>
+                            <p>{exercise.steps[0]}</p>
+                            <button
+                              type="button"
+                              className="details-toggle-btn"
+                              onClick={() =>
+                                setExpandedExerciseId(expanded ? null : exercise.id)
+                              }
+                            >
+                              {expanded ? (
+                                <>
+                                  Hide form guide &amp; modifications <ChevronUp size={14} />
+                                </>
+                              ) : (
+                                <>
+                                  Full steps, modifications &amp; safety <ChevronDown size={14} />
+                                </>
+                              )}
+                            </button>
+                            {expanded && (
+                              <div className="exercise-details-drawer">
+                                <div className="detail-block">
+                                  <small>INSTRUCTIONS</small>
+                                  <ol>
+                                    {exercise.steps.map(step => (
+                                      <li key={step}>{step}</li>
+                                    ))}
+                                  </ol>
+                                </div>
+                                <div className="mod-grid">
+                                  <div>
+                                    <small>BEGINNER OPTION</small>
+                                    <p>{exercise.modifications.beginner}</p>
+                                  </div>
+                                  <div>
+                                    <small>ADVANCED OPTION</small>
+                                    <p>{exercise.modifications.advanced}</p>
+                                  </div>
+                                </div>
+                                <div className="detail-block">
+                                  <small>COMMON MISTAKES TO AVOID</small>
+                                  <ul>
+                                    {exercise.commonMistakes.map(m => (
+                                      <li key={m}>{m}</li>
+                                    ))}
+                                  </ul>
+                                </div>
+                                <p className="safety-inline">
+                                  <strong>Safety:</strong> {exercise.safetyNote}
+                                  {exercise.optionalHouseholdNote
+                                    ? ` ${exercise.optionalHouseholdNote}`
+                                    : ''}
+                                </p>
+                              </div>
+                            )}
                             <div className="rep-timer">
                               <div className="timer-readout">
                                 <Timer size={17} />
@@ -835,7 +937,7 @@ export default function App() {
                               <div className="timer-actions">
                                 {!activeTimer || activeTimer.finished ? (
                                   <button className="primary compact" disabled={done} onClick={() => setTimer({ exerciseId: exercise.id, secondsLeft: exercise.pace, repsDone: 0, setNumber: 1, running: true, finished: false })}>
-                                    <Play size={14} /> {activeTimer?.finished ? 'Run timer again' : 'Start rep timer'}
+                                    <Play size={14} /> {activeTimer?.finished ? 'Run timer again' : 'Start timer'}
                                   </button>
                                 ) : (
                                   <button className="outline compact" onClick={() => setTimer(current => current ? { ...current, running: !current.running } : current)}>
@@ -848,14 +950,14 @@ export default function App() {
                                   </button>
                                 )}
                               </div>
-                              {activeTimer?.finished && <p className="timer-finished">Timer sequence complete. Check how you feel, then mark this routine complete.</p>}
+                              {activeTimer?.finished && <p className="timer-finished">Timer sequence complete. Rest {exercise.restSeconds}s if needed, then mark this exercise complete.</p>}
                             </div>
                             <button className={done ? 'complete-routine done' : 'complete-routine'} disabled={done} onClick={() => {
                               setCompletedExercises(current => current.includes(exercise.id) ? current : [...current, exercise.id]);
                               setTimer(null);
                               setNotice(getActionToast(coachMemory, 'exercise_done', exercise.name));
                             }}>
-                              {done ? <><CheckCircle2 size={16} /> Routine completed</> : <>Mark this routine complete <Check size={16} /></>}
+                              {done ? <><CheckCircle2 size={16} /> Completed</> : <>Mark exercise complete <Check size={16} /></>}
                             </button>
                           </div>
                         </div>
@@ -865,40 +967,34 @@ export default function App() {
                 </section>
                 <aside className="training-aside">
                   <section className="panel">
-                    <small>YOUR TRAINING SETTINGS</small>
-                    <h3>Built around you</h3>
-                    {[
-                      ['Goal', profile.goal],
-                      ['Experience', profile.level],
-                      ['Days per week', profile.days],
-                      ['Session length', profile.minutes + ' min'],
-                    ].map(x => (
-                      <div className="setting" key={x[0]}>
-                        <span>{x[0]}</span>
-                        <b>{x[1]}</b>
+                    <small>4-WEEK PROGRESSION</small>
+                    <h3>{activeProgramme.category}</h3>
+                    {activeProgramme.progression.map(w => (
+                      <div className="setting" key={w.week}>
+                        <span>Week {w.week}</span>
+                        <b>{w.title}</b>
                       </div>
                     ))}
-                    <button className="outline full" onClick={() => setPage('profile')}>Adjust preferences</button>
-                    <p className="safety">Choose manageable variations. Progress gradually and allow recovery between demanding sessions.</p>
+                    <button className="outline full" onClick={() => setPage('programmes')}>Switch programme</button>
                   </section>
                   <section className="panel music-panel">
                     <div className="music-title"><Music2 /><small>TRAINING SOUNDTRACK</small></div>
                     <h3>Find your workout rhythm.</h3>
-                    <p className="muted">Choose a soundtrack mood for each part of your session. These are in-app recommendations; playback and Spotify account linking are not connected yet.</p>
+                    <p className="muted">Choose a soundtrack mood for each part of your session. These are in-app suggestions; external playback is not connected yet.</p>
                     <div className="music-choice"><b>Upbeat pop</b><span>Warm-up · steady movement</span></div>
                     <div className="music-choice"><b>Afrobeats energy</b><span>Full-body strength · feel-good pace</span></div>
                     <div className="music-choice"><b>Hip-hop focus</b><span>Strength sets · confident rhythm</span></div>
                     <div className="music-choice"><b>Lo-fi calm</b><span>Cool-down · stretching and breathing</span></div>
                   </section>
                   <button className="finish-workout" disabled={completedExercises.length !== routine.length || sessionLogged} onClick={async () => {
-                    await log('workout', 'Home strength session', profile.minutes + ' minutes');
+                    await log('workout', activeProgramme.title, `${activeLevel} · ${activeProgramme.durationMinutes} min`);
                     setSessionLogged(true);
                     setNotice(getActionToast(coachMemory, 'workout_done'));
                   }}>
-                    <CheckCircle2 size={18} /> {sessionLogged ? 'Workout saved' : 'Finish workout · all routines done'}
+                    <CheckCircle2 size={18} /> {sessionLogged ? 'Workout saved' : 'Finish workout · all exercises done'}
                   </button>
-                  {completedExercises.length !== routine.length && <p className="finish-hint">Complete each routine above to unlock the final workout check-off.</p>}
-                  <p className="safety">Stop if you feel pain, dizziness or unwell. Use a stable surface for incline push-ups. Adjust or skip any movement that does not feel right.</p>
+                  {completedExercises.length !== routine.length && <p className="finish-hint">Complete each exercise above to unlock the final workout check-off.</p>}
+                  <p className="safety">Stop if you feel pain, dizziness or unwell. Every Stay Fit movement is equipment-free; household supports are strictly optional.</p>
                 </aside>
               </div>
             </>
@@ -964,6 +1060,53 @@ export default function App() {
                   </p>
                 </section>
               </div>
+              <section className="panel analytics-panel">
+                <div className="style-row-head">
+                  <div>
+                    <small>ADVANCED ANALYTICS</small>
+                    <h3>Entry breakdown &amp; consistency trends</h3>
+                  </div>
+                  {!entitlements?.entitlements.analytics && (
+                    <span className="tier-badge tier-plus">
+                      <Lock size={10} /> Plus &amp; Elite
+                    </span>
+                  )}
+                </div>
+                {entitlements?.entitlements.analytics ? (
+                  <div className="analytics-bars">
+                    {(['workout', 'measurement', 'weight', 'strength'] as const).map(
+                      kind => {
+                        const count = logs.filter(l => l.kind === kind).length;
+                        const max = Math.max(1, logs.length);
+                        return (
+                          <div className="analytics-row" key={kind}>
+                            <span>{kind}</span>
+                            <div className="progress-track">
+                              <span style={{ width: (count / max) * 100 + '%' }} />
+                            </div>
+                            <strong>{count}</strong>
+                          </div>
+                        );
+                      }
+                    )}
+                  </div>
+                ) : (
+                  <div className="analytics-locked">
+                    <p className="muted">
+                      Detailed entry breakdowns, weekly volume trends, and
+                      long-term reports unlock on the <strong>Plus</strong> and{' '}
+                      <strong>Elite</strong> plans (verified on the backend).
+                    </p>
+                    <button
+                      type="button"
+                      className="outline compact"
+                      onClick={() => setPage('membership')}
+                    >
+                      <Crown size={14} /> Explore Membership
+                    </button>
+                  </div>
+                )}
+              </section>
             </>
           )}
           {page === 'wellness' && (
@@ -1325,90 +1468,13 @@ export default function App() {
         onRefreshNudge={() => void refreshCoachNudge()}
         onSendSampleNotification={sendPersonalizedNotification}
         onMessagesChange={handleCoachMessagesChange}
+        coachQuota={entitlements?.coachQuota || null}
+        onQuotaChange={() => void loadEntitlements(userId)}
       />
     </div>
   );
 }
-function ExerciseDemo({ exerciseId, name }: { exerciseId: string; name: string }) {
-  const [playing, setPlaying] = useState(true);
-  return (
-    <div className={`demo-player demo-${exerciseId} ${playing ? 'is-playing' : 'is-paused'}`}>
-      <div className="demo-screen">
-        <span className="demo-screen-label">STAY FIT · MOVEMENT PREVIEW</span>
-        <svg viewBox="0 0 240 150" role="img" aria-label={name + ' animated movement preview'}>
-          <path d="M18 126 H222" stroke="#b9c9b2" strokeWidth="2" strokeLinecap="round" />
-          {exerciseId === 'squat' && (
-            <g className="demo-squat-figure" fill="none" stroke="#315d43" strokeWidth="7" strokeLinecap="round" strokeLinejoin="round">
-              <circle cx="120" cy="22" r="10" fill="#d4e5c6" strokeWidth="2" />
-              <path d="M120 34 L120 79 M120 46 L91 64 L83 54 M120 46 L149 64 L157 54 M120 79 L99 118 L88 118 M120 79 L141 118 L152 118" />
-              <path d="M108 51 Q120 58 132 51" stroke="#8fb75e" strokeWidth="4" />
-            </g>
-          )}
-          {exerciseId === 'pushup' && (
-            <g className="demo-pushup-figure" fill="none" stroke="#315d43" strokeWidth="7" strokeLinecap="round" strokeLinejoin="round">
-              <circle cx="194" cy="66" r="10" fill="#d4e5c6" strokeWidth="2" />
-              <path d="M181 72 L79 82 L43 90 M91 81 L79 119 M115 79 L110 119 M79 82 L53 119" />
-              <path d="M82 83 L120 76" stroke="#8fb75e" strokeWidth="4" />
-            </g>
-          )}
-          {exerciseId === 'bridge' && (
-            <g className="demo-bridge-figure" fill="none" stroke="#315d43" strokeWidth="7" strokeLinecap="round" strokeLinejoin="round">
-              <circle cx="35" cy="105" r="10" fill="#d4e5c6" strokeWidth="2" />
-              <path d="M47 106 Q76 106 103 77 Q126 60 153 86 L177 106 M153 86 L168 124 M177 106 L196 124" />
-              <path d="M91 87 Q119 66 148 85" stroke="#8fb75e" strokeWidth="5" />
-            </g>
-          )}
-          {exerciseId === 'deadbug' && (
-            <g className="demo-deadbug-figure" fill="none" stroke="#315d43" strokeWidth="7" strokeLinecap="round" strokeLinejoin="round">
-              <circle cx="34" cy="105" r="10" fill="#d4e5c6" strokeWidth="2" />
-              <path d="M46 105 L105 105 M70 103 L70 48 M70 48 L53 32 M70 48 L87 32 M105 105 L128 58 L151 43 M105 105 L126 121 L150 121" />
-              <path d="M92 101 L106 101" stroke="#8fb75e" strokeWidth="5" />
-            </g>
-          )}
-          {(exerciseId === 'warmup' || exerciseId === 'cooldown') && (
-            <g className="demo-mobility-figure" fill="none" stroke="#315d43" strokeWidth="7" strokeLinecap="round" strokeLinejoin="round">
-              <circle cx="120" cy="22" r="10" fill="#d4e5c6" strokeWidth="2" />
-              <path d="M120 34 L120 82 M120 47 L85 61 L75 48 M120 47 L155 61 L165 48 M120 82 L101 119 L91 119 M120 82 L139 119 L149 119" />
-              <path d="M110 48 Q120 54 130 48" stroke="#8fb75e" strokeWidth="4" />
-            </g>
-          )}
-        </svg>
-        <span className="demo-motion-tag">{playing ? 'LOOPING TECHNIQUE PREVIEW' : 'PREVIEW PAUSED'}</span>
-      </div>
-      <div className="demo-controls">
-        <button type="button" className="demo-toggle" onClick={() => setPlaying(value => !value)}>
-          {playing ? <Pause size={14} /> : <Play size={14} />}
-          {playing ? 'Pause movement' : 'Play movement'}
-        </button>
-        <span>Original animated guide</span>
-      </div>
-      <p className="demo-caption">Illustrative motion guide, not a substitute for coaching or pain-free range of motion.</p>
-    </div>
-  );
-}
 
-function MuscleSketch({ focus }: { focus: string }) {
-  const highlights: Record<string, { x: number; y: number; label: string }> = {
-    warmup: { x: 48, y: 42, label: 'Full body' },
-    squat: { x: 48, y: 74, label: 'Legs and glutes' },
-    pushup: { x: 48, y: 39, label: 'Chest and arms' },
-    bridge: { x: 48, y: 70, label: 'Glutes' },
-    deadbug: { x: 48, y: 53, label: 'Core' },
-    cooldown: { x: 48, y: 42, label: 'Full body' },
-  };
-  const point = highlights[focus] || highlights.warmup;
-  return (
-    <svg className="muscle-sketch" viewBox="0 0 96 112" role="img" aria-label={point.label + ' focus illustration'}>
-      <circle cx="48" cy="13" r="8" fill="#e8eee4" stroke="#55715e" strokeWidth="1.5" />
-      <path d="M38 25 Q48 20 58 25 L63 48 L58 65 L57 91 L52 91 L48 66 L43 91 L38 91 L38 65 L33 48 Z" fill="#e8eee4" stroke="#55715e" strokeWidth="1.5" strokeLinejoin="round" />
-      <path d="M36 28 L25 53 L29 56 L41 39 M60 28 L71 53 L67 56 L55 39" fill="none" stroke="#55715e" strokeWidth="4" strokeLinecap="round" />
-      <path d="M43 91 L40 106 M53 91 L56 106" fill="none" stroke="#55715e" strokeWidth="4" strokeLinecap="round" />
-      <ellipse cx={point.x} cy={point.y} rx="12" ry="9" fill="#b9df70" fillOpacity=".9" stroke="#47744d" strokeWidth="1.2" />
-      <path d="M48 22 L48 87" stroke="#55715e" strokeOpacity=".35" strokeDasharray="2 3" />
-      <text x="48" y="110" textAnchor="middle" fontSize="5" fill="#42634b">{point.label}</text>
-    </svg>
-  );
-}
 
 function Metric({
   icon,

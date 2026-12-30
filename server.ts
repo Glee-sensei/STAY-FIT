@@ -4,12 +4,129 @@ import { fileURLToPath } from 'node:url';
 import express, { type Request, type Response } from 'express';
 import { GoogleGenAI } from '@google/genai';
 
+import {
+  DEFAULT_PLANS,
+  SUPPORTED_CURRENCIES,
+  hasTierAccess,
+  isSupportedCurrency,
+  type PlanDefinition,
+  type SubscriptionTier,
+} from './shared/plans.ts';
+import {
+  WORKOUT_PROGRAMMES,
+  summarizeProgramme,
+} from './shared/programmes.ts';
+
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const distDir = path.join(__dirname, 'dist');
 const port = Number(process.env.PORT) || 3000;
 
 const COACH_MODEL = 'gemini-helium';
+
+// Server-side entitlement store (never trusts client-supplied tier values).
+// In production, back this with a persistent database updated only by verified payment webhooks.
+const userTiers = new Map<string, SubscriptionTier>();
+const dailyCoachUsage = new Map<string, number>();
+
+const VALID_TIERS: SubscriptionTier[] = ['free', 'starter', 'plus', 'elite'];
+
+function isValidPlanDefinition(item: unknown): item is PlanDefinition {
+  if (!item || typeof item !== 'object' || Array.isArray(item)) return false;
+  const p = item as Record<string, unknown>;
+  return (
+    typeof p.id === 'string' &&
+    VALID_TIERS.includes(p.id as SubscriptionTier) &&
+    typeof p.name === 'string' &&
+    typeof p.dailyCoachMessages === 'number' &&
+    Number.isFinite(p.dailyCoachMessages) &&
+    p.dailyCoachMessages > 0 &&
+    Boolean(p.provisionalPricing) &&
+    typeof p.provisionalPricing === 'object' &&
+    !Array.isArray(p.provisionalPricing) &&
+    Boolean(p.entitlements) &&
+    typeof p.entitlements === 'object' &&
+    Array.isArray(p.features)
+  );
+}
+
+function loadPlansConfig(): PlanDefinition[] {
+  const raw = process.env.STAYFIT_PLANS_JSON;
+  if (!raw || !raw.trim()) return DEFAULT_PLANS;
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed) || parsed.length === 0) return DEFAULT_PLANS;
+    const valid = parsed.filter(isValidPlanDefinition);
+    return valid.length > 0 ? valid : DEFAULT_PLANS;
+  } catch {
+    return DEFAULT_PLANS;
+  }
+}
+
+const ACTIVE_PLANS = loadPlansConfig();
+
+function getPlan(tier: SubscriptionTier): PlanDefinition {
+  return ACTIVE_PLANS.find(p => p.id === tier) || ACTIVE_PLANS[0] || DEFAULT_PLANS[0];
+}
+
+function getCallerId(req: Request): string {
+  const headerVal = req.headers['x-stayfit-user'];
+  const raw = typeof headerVal === 'string' ? headerVal : '';
+  const cleaned = raw.trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+  return cleaned || 'local-user';
+}
+
+function getUserTier(userId: string): SubscriptionTier {
+  return userTiers.get(userId) || 'free';
+}
+
+function todayKey(userId: string): string {
+  const date = new Date().toISOString().slice(0, 10);
+  return `${userId}:${date}`;
+}
+
+function getCoachQuota(userId: string) {
+  const tier = getUserTier(userId);
+  const plan = getPlan(tier);
+  const used = dailyCoachUsage.get(todayKey(userId)) || 0;
+  const limit = plan.dailyCoachMessages;
+  return {
+    tier,
+    used,
+    limit,
+    remaining: Math.max(0, limit - used),
+  };
+}
+
+function consumeCoachQuota(userId: string) {
+  const quota = getCoachQuota(userId);
+  if (quota.used >= quota.limit) {
+    return { allowed: false, quota };
+  }
+  const key = todayKey(userId);
+  dailyCoachUsage.set(key, quota.used + 1);
+  return {
+    allowed: true,
+    quota: {
+      ...quota,
+      used: quota.used + 1,
+      remaining: Math.max(0, quota.limit - (quota.used + 1)),
+    },
+  };
+}
+
+function refundCoachQuota(userId: string) {
+  const key = todayKey(userId);
+  const current = dailyCoachUsage.get(key) || 0;
+  if (current > 0) dailyCoachUsage.set(key, current - 1);
+}
+
+function isBillingConfigured(): boolean {
+  return Boolean(
+    (process.env.STRIPE_SECRET_KEY && process.env.STRIPE_SECRET_KEY.trim()) ||
+      (process.env.PAYSTACK_SECRET_KEY && process.env.PAYSTACK_SECRET_KEY.trim())
+  );
+}
 
 function getGeminiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
@@ -195,6 +312,12 @@ function buildCoachSystemInstruction(context: Record<string, unknown>): string {
     '- Reference the user’s actual name, goal, experience level, session length, completed exercises, recent logs, or weather naturally when relevant.',
     '- Ask a brief, personality-matched follow-up question when it genuinely helps tailor the next step.',
     '',
+    'Home-workout-first rule (STRICT):',
+    '- Stay Fit is a 100% zero-equipment home workout platform.',
+    '- NEVER recommend gym memberships, dumbbells, barbells, resistance bands, gym machines, treadmills, stationary bicycles, or specialized fitness equipment.',
+    '- Only recommend bodyweight movements and ordinary available floor space. Household objects (like a sturdy chair, wall, or towel) may only be mentioned as optional alternatives, never requirements.',
+    '- Adapt progressions to the user’s level (Beginner, Intermediate, Advanced) safely.',
+    '',
     'Safety rules (STRICT — always override humor/roasting):',
     '- NEVER roast, mock, or joke about body weight, body shape, appearance, injuries, pain, dizziness, medical symptoms, eating habits, or mental health.',
     '- NEVER diagnose conditions or claim to be a doctor, physiotherapist, or clinician.',
@@ -290,12 +413,31 @@ app.post('/api/coach/chat', async (req: Request, res: Response) => {
     return;
   }
 
+  const callerId = getCallerId(req);
+  const currentQuota = getCoachQuota(callerId);
+  if (currentQuota.used >= currentQuota.limit) {
+    res.status(429).json({
+      error: `Daily AI coaching limit reached for your ${currentQuota.tier} plan (${currentQuota.limit}/day). Try again tomorrow or explore membership tiers.`,
+      quota: currentQuota,
+    });
+    return;
+  }
+
   let ai: GoogleGenAI;
   try {
     ai = getGeminiClient();
   } catch (err) {
     const info = formatErrorResponse(err);
     res.status(info.status).json({ error: info.message });
+    return;
+  }
+
+  const consumption = consumeCoachQuota(callerId);
+  if (!consumption.allowed) {
+    res.status(429).json({
+      error: `Daily AI coaching limit reached for your ${consumption.quota.tier} plan (${consumption.quota.limit}/day).`,
+      quota: consumption.quota,
+    });
     return;
   }
 
@@ -339,15 +481,17 @@ app.post('/api/coach/chat', async (req: Request, res: Response) => {
 
     if (!clientClosed) {
       if (!emittedAny) {
+        refundCoachQuota(callerId);
         sendEvent({
           type: 'error',
           message: 'Your coach returned an empty response. Please try asking again.',
         });
       } else {
-        sendEvent({ type: 'done' });
+        sendEvent({ type: 'done', quota: consumption.quota });
       }
     }
   } catch (err) {
+    refundCoachQuota(callerId);
     const info = formatErrorResponse(err);
     sendEvent({ type: 'error', message: info.message });
   } finally {
@@ -359,12 +503,31 @@ app.post('/api/coach/chat', async (req: Request, res: Response) => {
 
 app.post('/api/coach', async (req: Request, res: Response) => {
   const body = isObject(req.body) ? req.body : {};
+  const callerId = getCallerId(req);
+  const currentQuota = getCoachQuota(callerId);
+  if (currentQuota.used >= currentQuota.limit) {
+    res.status(429).json({
+      error: `Daily AI coaching limit reached for your ${currentQuota.tier} plan (${currentQuota.limit}/day). Try again tomorrow or explore membership tiers.`,
+      quota: currentQuota,
+    });
+    return;
+  }
+
   let ai: GoogleGenAI;
   try {
     ai = getGeminiClient();
   } catch (err) {
     const info = formatErrorResponse(err);
     res.status(info.status).json({ error: info.message });
+    return;
+  }
+
+  const consumption = consumeCoachQuota(callerId);
+  if (!consumption.allowed) {
+    res.status(429).json({
+      error: `Daily AI coaching limit reached for your ${consumption.quota.tier} plan (${consumption.quota.limit}/day).`,
+      quota: consumption.quota,
+    });
     return;
   }
 
@@ -379,11 +542,13 @@ app.post('/api/coach', async (req: Request, res: Response) => {
     });
     const advice = interaction.output_text?.trim();
     if (!advice) {
+      refundCoachQuota(callerId);
       res.status(502).json({ error: 'Your coach returned an empty response. Please try again.' });
       return;
     }
-    res.json({ advice });
+    res.json({ advice, quota: consumption.quota });
   } catch (err) {
+    refundCoachQuota(callerId);
     const info = formatErrorResponse(err);
     res.status(info.status).json({ error: info.message });
   }
@@ -573,6 +738,127 @@ app.post('/api/coach/nudge', async (req: Request, res: Response) => {
     const info = formatErrorResponse(err);
     res.status(info.status).json({ error: info.message });
   }
+});
+
+// Configurable membership plans & multi-currency provisional pricing
+app.get('/api/plans', (req: Request, res: Response) => {
+  const rawCurrency =
+    typeof req.query.currency === 'string'
+      ? req.query.currency.toUpperCase()
+      : 'USD';
+  const currency = isSupportedCurrency(rawCurrency) ? rawCurrency : 'USD';
+  res.json({
+    currency,
+    pricingStatus: 'provisional',
+    billingConfigured: isBillingConfigured(),
+    supportedCurrencies: SUPPORTED_CURRENCIES,
+    plans: ACTIVE_PLANS.map(plan => ({
+      id: plan.id,
+      name: plan.name,
+      tagline: plan.tagline,
+      badge: plan.badge,
+      dailyCoachMessages: plan.dailyCoachMessages,
+      maxProgrammesLabel: plan.maxProgrammesLabel,
+      features: plan.features,
+      entitlements: plan.entitlements,
+      price: plan.provisionalPricing[currency] || plan.provisionalPricing.USD,
+      currency,
+    })),
+  });
+});
+
+// Server-enforced entitlement snapshot (cannot be overridden by client payload)
+app.get('/api/entitlements', (req: Request, res: Response) => {
+  const callerId = getCallerId(req);
+  const tier = getUserTier(callerId);
+  const plan = getPlan(tier);
+  const quota = getCoachQuota(callerId);
+  const unlockedProgrammeIds = WORKOUT_PROGRAMMES.filter(p =>
+    hasTierAccess(tier, p.requiredTier)
+  ).map(p => p.id);
+
+  res.json({
+    tier,
+    planName: plan.name,
+    entitlements: plan.entitlements,
+    coachQuota: quota,
+    unlockedProgrammeIds,
+    billingConfigured: isBillingConfigured(),
+  });
+});
+
+// Programme catalogue summary (exercise prescriptions withheld for locked tiers)
+app.get('/api/programmes', (req: Request, res: Response) => {
+  const callerId = getCallerId(req);
+  const tier = getUserTier(callerId);
+  const category =
+    typeof req.query.category === 'string' ? req.query.category.trim() : '';
+
+  const filtered = category
+    ? WORKOUT_PROGRAMMES.filter(
+        p => p.category.toLowerCase() === category.toLowerCase()
+      )
+    : WORKOUT_PROGRAMMES;
+
+  res.json({
+    currentTier: tier,
+    programmes: filtered.map(p =>
+      summarizeProgramme(p, !hasTierAccess(tier, p.requiredTier))
+    ),
+  });
+});
+
+// Protected full programme detail — enforces tier access on the backend
+app.get('/api/programmes/:id', (req: Request, res: Response) => {
+  const callerId = getCallerId(req);
+  const tier = getUserTier(callerId);
+  const id = cleanStr(String(req.params.id || ''), 48);
+  const programme = WORKOUT_PROGRAMMES.find(p => p.id === id);
+
+  if (!programme) {
+    res.status(404).json({ error: 'Workout programme not found.' });
+    return;
+  }
+
+  if (!hasTierAccess(tier, programme.requiredTier)) {
+    res.status(403).json({
+      error: `This programme requires the ${programme.requiredTier.charAt(0).toUpperCase() + programme.requiredTier.slice(1)} plan or higher.`,
+      requiredTier: programme.requiredTier,
+      currentTier: tier,
+    });
+    return;
+  }
+
+  res.json({ programme, currentTier: tier });
+});
+
+// Honest billing route — never fakes payment success or grants unpaid tiers
+app.post('/api/billing/checkout', (req: Request, res: Response) => {
+  const body = isObject(req.body) ? req.body : {};
+  const tier = cleanStr(body.tier, 24);
+  const rawCurrency = cleanStr(body.currency, 8).toUpperCase();
+  const interval = body.interval === 'annual' ? 'annual' : 'monthly';
+
+  if (!['starter', 'plus', 'elite'].includes(tier)) {
+    res.status(400).json({ error: 'Please select a valid paid membership tier.' });
+    return;
+  }
+  const currency = isSupportedCurrency(rawCurrency) ? rawCurrency : 'USD';
+
+  if (!isBillingConfigured()) {
+    res.status(501).json({
+      error:
+        'Live checkout is not connected yet. Pricing shown is provisional and configurable — connect a payment provider (such as Stripe or Paystack) with verified server webhooks before accepting real payments.',
+      requested: { tier, currency, interval },
+    });
+    return;
+  }
+
+  res.status(501).json({
+    error:
+      'A payment key is detected, but checkout session and verified webhook handlers must be finalized for your chosen provider before charging users.',
+    requested: { tier, currency, interval },
+  });
 });
 
 const hasBuiltApp = fs.existsSync(path.join(distDir, 'index.html'));
