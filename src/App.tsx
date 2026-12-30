@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { auth, api, notifications } from '@appdeploy/client';
+import { auth, api, notifications } from './lib/appdeploy-client';
 import {
   Activity,
   ArrowUpRight,
@@ -15,7 +15,6 @@ import {
   Moon,
   ShieldCheck,
   Sparkles,
-  Target,
   TrendingUp,
   UserRound,
   Menu,
