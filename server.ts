@@ -16,6 +16,23 @@ import {
   WORKOUT_PROGRAMMES,
   summarizeProgramme,
 } from './shared/programmes.ts';
+import {
+  buildCsvReport,
+  buildReportSummary,
+  buildUserReport,
+  buildWeeklyLeaderboard,
+  claimOwnerPasscode,
+  getOwnerAuthStatus,
+  issueOwnerSession,
+  recordEvent,
+  recordUpgradeInterest,
+  revokeOwnerSession,
+  updateLeaderboardProfile,
+  updateOperatingCosts,
+  verifyOwnerPasscode,
+  verifyOwnerSession,
+  type TrackedEventType,
+} from './server/analyticsStore.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -23,6 +40,8 @@ const distDir = path.join(__dirname, 'dist');
 const port = Number(process.env.PORT) || 3000;
 
 const COACH_MODEL = 'gemini-helium';
+const FREE_YEAR_ACCESS = process.env.STAYFIT_FREE_YEAR_ACCESS !== 'false';
+const FREE_YEAR_DAILY_COACH_LIMIT = 100;
 
 // Server-side entitlement store (never trusts client-supplied tier values).
 // In production, back this with a persistent database updated only by verified payment webhooks.
@@ -77,6 +96,7 @@ function getCallerId(req: Request): string {
 }
 
 function getUserTier(userId: string): SubscriptionTier {
+  if (FREE_YEAR_ACCESS) return 'elite';
   return userTiers.get(userId) || 'free';
 }
 
@@ -89,7 +109,7 @@ function getCoachQuota(userId: string) {
   const tier = getUserTier(userId);
   const plan = getPlan(tier);
   const used = dailyCoachUsage.get(todayKey(userId)) || 0;
-  const limit = plan.dailyCoachMessages;
+  const limit = FREE_YEAR_ACCESS ? FREE_YEAR_DAILY_COACH_LIMIT : plan.dailyCoachMessages;
   return {
     tier,
     used,
@@ -165,9 +185,14 @@ function buildCoachSystemInstruction(context: Record<string, unknown>): string {
       ? Math.round(context.water)
       : 0;
 
+  const liveCity = weather ? cleanStr(weather.city, 100) : '';
   const profileSummary = [
     cleanStr(profile.name) ? `Name: ${cleanStr(profile.name)}` : 'Name: Not provided yet',
-    cleanStr(profile.city) ? `City: ${cleanStr(profile.city)}` : '',
+    liveCity
+      ? `Current location (live weather): ${liveCity}`
+      : cleanStr(profile.city)
+        ? `Home city (fallback): ${cleanStr(profile.city)}`
+        : '',
     cleanStr(profile.goal) ? `Main goal: ${cleanStr(profile.goal)}` : '',
     cleanStr(profile.level) ? `Experience level: ${cleanStr(profile.level)}` : '',
     cleanStr(profile.days) ? `Training days per week: ${cleanStr(profile.days)}` : '',
@@ -487,6 +512,12 @@ app.post('/api/coach/chat', async (req: Request, res: Response) => {
           message: 'Your coach returned an empty response. Please try asking again.',
         });
       } else {
+        const weatherObj = isObject(body.weather) ? body.weather : null;
+        recordEvent({
+          userId: callerId,
+          type: 'coach_message',
+          city: weatherObj ? cleanStr(weatherObj.city, 80) : undefined,
+        });
         sendEvent({ type: 'done', quota: consumption.quota });
       }
     }
@@ -546,6 +577,12 @@ app.post('/api/coach', async (req: Request, res: Response) => {
       res.status(502).json({ error: 'Your coach returned an empty response. Please try again.' });
       return;
     }
+    const weatherObj = isObject(body.weather) ? body.weather : null;
+    recordEvent({
+      userId: callerId,
+      type: 'coach_message',
+      city: weatherObj ? cleanStr(weatherObj.city, 80) : undefined,
+    });
     res.json({ advice, quota: consumption.quota });
   } catch (err) {
     refundCoachQuota(callerId);
@@ -649,6 +686,7 @@ app.post('/api/coach/learn', async (req: Request, res: Response) => {
 
     const raw = interaction.output_text?.trim() || '{}';
     const parsed = JSON.parse(raw);
+    recordEvent({ userId: getCallerId(req), type: 'coach_style_updated' });
     res.json(parsed);
   } catch (err) {
     const info = formatErrorResponse(err);
@@ -779,7 +817,8 @@ app.get('/api/entitlements', (req: Request, res: Response) => {
 
   res.json({
     tier,
-    planName: plan.name,
+    planName: FREE_YEAR_ACCESS ? 'Free Access Year (All Features)' : plan.name,
+    freeYearAccess: FREE_YEAR_ACCESS,
     entitlements: plan.entitlements,
     coachQuota: quota,
     unlockedProgrammeIds,
@@ -832,18 +871,28 @@ app.get('/api/programmes/:id', (req: Request, res: Response) => {
   res.json({ programme, currentTier: tier });
 });
 
-// Honest billing route — never fakes payment success or grants unpaid tiers
+// Honest billing route — paid memberships are paused during Free Access Year
 app.post('/api/billing/checkout', (req: Request, res: Response) => {
   const body = isObject(req.body) ? req.body : {};
   const tier = cleanStr(body.tier, 24);
   const rawCurrency = cleanStr(body.currency, 8).toUpperCase();
   const interval = body.interval === 'annual' ? 'annual' : 'monthly';
+  const currency = isSupportedCurrency(rawCurrency) ? rawCurrency : 'USD';
+
+  if (FREE_YEAR_ACCESS) {
+    res.json({
+      freeYearAccess: true,
+      message:
+        'Stay Fit is currently free for everyone — all workouts, live weather guidance, progress analytics, and AI coaching are unlocked with no payment required.',
+      requested: { tier, currency, interval },
+    });
+    return;
+  }
 
   if (!['starter', 'plus', 'elite'].includes(tier)) {
     res.status(400).json({ error: 'Please select a valid paid membership tier.' });
     return;
   }
-  const currency = isSupportedCurrency(rawCurrency) ? rawCurrency : 'USD';
 
   if (!isBillingConfigured()) {
     res.status(501).json({
@@ -859,6 +908,174 @@ app.post('/api/billing/checkout', (req: Request, res: Response) => {
       'A payment key is detected, but checkout session and verified webhook handlers must be finalized for your chosen provider before charging users.',
     requested: { tier, currency, interval },
   });
+});
+
+// =====================================================
+// Usage Tracking & Owner Growth Reporting Routes
+// =====================================================
+const CLIENT_ALLOWED_EVENTS = new Set<TrackedEventType>([
+  'app_open',
+  'workout_started',
+  'workout_completed',
+  'exercise_completed',
+  'progress_logged',
+  'step_goal_completed',
+  'challenge_completed',
+  'upgrade_interest_clicked',
+]);
+
+app.post('/api/analytics/event', (req: Request, res: Response) => {
+  const body = isObject(req.body) ? req.body : {};
+  const type = cleanStr(body.type, 40) as TrackedEventType;
+  if (!CLIENT_ALLOWED_EVENTS.has(type)) {
+    res.status(400).json({ error: 'Invalid event type.' });
+    return;
+  }
+  const callerId = getCallerId(req);
+  recordEvent({
+    userId: callerId,
+    type,
+    programmeId: cleanStr(body.programmeId, 48) || undefined,
+    programmeTitle: cleanStr(body.programmeTitle, 80) || undefined,
+    level: cleanStr(body.level, 24) || undefined,
+    city: cleanStr(body.city, 80) || undefined,
+  });
+  res.json({ ok: true });
+});
+
+app.post('/api/analytics/upgrade-interest', (req: Request, res: Response) => {
+  const body = isObject(req.body) ? req.body : {};
+  const rawTier = cleanStr(body.preferredTier, 24).toLowerCase();
+  const preferredTier = (
+    ['starter', 'plus', 'elite', 'unsure'].includes(rawTier) ? rawTier : 'unsure'
+  ) as 'starter' | 'plus' | 'elite' | 'unsure';
+  const willingnessToPay = cleanStr(body.willingnessToPay, 40) || 'Unsure';
+  const rawCurrency = cleanStr(body.currency, 8).toUpperCase();
+  const currency = isSupportedCurrency(rawCurrency) ? rawCurrency : 'USD';
+  const rawEmail = cleanStr(body.email, 120);
+  const email =
+    rawEmail && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawEmail) ? rawEmail : undefined;
+  const note = cleanStr(body.note, 300) || undefined;
+
+  recordUpgradeInterest({
+    userId: getCallerId(req),
+    preferredTier,
+    willingnessToPay,
+    currency,
+    email,
+    note,
+  });
+  res.status(201).json({
+    saved: true,
+    message: 'Thanks! Your feedback helps shape Stay Fit after the free-access year.',
+  });
+});
+
+app.get('/api/reports/status', (_req: Request, res: Response) => {
+  res.json(getOwnerAuthStatus());
+});
+
+app.post('/api/reports/claim', (req: Request, res: Response) => {
+  const body = isObject(req.body) ? req.body : {};
+  const passcode = typeof body.passcode === 'string' ? body.passcode.trim() : '';
+  const result = claimOwnerPasscode(passcode);
+  if (!result.ok) {
+    res.status(409).json({ error: result.error });
+    return;
+  }
+  res.status(201).json({ token: result.token });
+});
+
+app.post('/api/reports/login', (req: Request, res: Response) => {
+  const body = isObject(req.body) ? req.body : {};
+  const passcode = typeof body.passcode === 'string' ? body.passcode.trim() : '';
+  if (!passcode) {
+    res.status(400).json({ error: 'Please enter the owner report passcode.' });
+    return;
+  }
+  if (!verifyOwnerPasscode(passcode)) {
+    res.status(401).json({ error: 'Incorrect owner passcode.' });
+    return;
+  }
+  res.json({ token: issueOwnerSession() });
+});
+
+app.post('/api/reports/logout', (req: Request, res: Response) => {
+  revokeOwnerSession(req.headers.authorization);
+  res.json({ ok: true });
+});
+
+function requireOwnerReportAuth(req: Request, res: Response): boolean {
+  if (!verifyOwnerSession(req.headers.authorization)) {
+    res.status(401).json({ error: 'Owner sign-in required to view usage reports.' });
+    return false;
+  }
+  return true;
+}
+
+app.get('/api/reports/summary', (req: Request, res: Response) => {
+  if (!requireOwnerReportAuth(req, res)) return;
+  res.json(buildReportSummary());
+});
+
+app.put('/api/reports/costs', (req: Request, res: Response) => {
+  if (!requireOwnerReportAuth(req, res)) return;
+  const body = isObject(req.body) ? req.body : {};
+  const updated = updateOperatingCosts({
+    hostingMonthlyUsd: typeof body.hostingMonthlyUsd === 'number' ? body.hostingMonthlyUsd : undefined,
+    aiMonthlyBaseUsd: typeof body.aiMonthlyBaseUsd === 'number' ? body.aiMonthlyBaseUsd : undefined,
+    otherMonthlyUsd: typeof body.otherMonthlyUsd === 'number' ? body.otherMonthlyUsd : undefined,
+    perCoachMessageUsd: typeof body.perCoachMessageUsd === 'number' ? body.perCoachMessageUsd : undefined,
+  });
+  res.json({ costs: updated, summary: buildReportSummary() });
+});
+
+app.get('/api/reports/export', (req: Request, res: Response) => {
+  if (!requireOwnerReportAuth(req, res)) return;
+  const format = typeof req.query.format === 'string' ? req.query.format.toLowerCase() : 'csv';
+  const dateStamp = new Date().toISOString().slice(0, 10);
+
+  if (format === 'json') {
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="stayfit-usage-report-${dateStamp}.json"`
+    );
+    res.send(JSON.stringify(buildReportSummary(), null, 2));
+    return;
+  }
+
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+  res.setHeader(
+    'Content-Disposition',
+    `attachment; filename="stayfit-usage-report-${dateStamp}.csv"`
+  );
+  res.send('\uFEFF' + buildCsvReport());
+});
+
+// =====================================================
+// Weekly Leaderboard & Personal User Report Routes
+// =====================================================
+app.get('/api/leaderboard/weekly', (req: Request, res: Response) => {
+  res.json(buildWeeklyLeaderboard(getCallerId(req)));
+});
+
+app.put('/api/leaderboard/profile', (req: Request, res: Response) => {
+  const body = isObject(req.body) ? req.body : {};
+  const displayName =
+    typeof body.displayName === 'string' ? body.displayName : undefined;
+  const visible =
+    typeof body.visible === 'boolean' ? body.visible : undefined;
+  const updated = updateLeaderboardProfile({
+    userId: getCallerId(req),
+    displayName,
+    visible,
+  });
+  res.json({ saved: true, ...updated });
+});
+
+app.get('/api/me/report', (req: Request, res: Response) => {
+  res.json(buildUserReport(getCallerId(req)));
 });
 
 const hasBuiltApp = fs.existsSync(path.join(distDir, 'index.html'));

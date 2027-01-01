@@ -77,6 +77,81 @@ function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+async function fetchForecastByCoords(
+  latitude: number,
+  longitude: number
+) {
+  const forecastRes = await fetch(
+    'https://api.open-meteo.com/v1/forecast?latitude=' +
+      encodeURIComponent(String(latitude)) +
+      '&longitude=' +
+      encodeURIComponent(String(longitude)) +
+      '&current=temperature_2m,relative_humidity_2m,apparent_temperature,weather_code&timezone=auto'
+  );
+  if (!forecastRes.ok) throw new Error('Forecast unavailable');
+
+  const data = (await forecastRes.json()) as {
+    current?: {
+      temperature_2m: number;
+      relative_humidity_2m: number;
+      apparent_temperature: number;
+      weather_code: number;
+    };
+  };
+  const current = data.current;
+  if (!current) throw new Error('Weather unavailable');
+  return current;
+}
+
+async function reverseGeocodeLabel(
+  latitude: number,
+  longitude: number
+): Promise<string> {
+  try {
+    const res = await fetch(
+      'https://api.bigdatacloud.net/data/reverse-geocode-client?latitude=' +
+        encodeURIComponent(String(latitude)) +
+        '&longitude=' +
+        encodeURIComponent(String(longitude)) +
+        '&localityLanguage=en'
+    );
+    if (!res.ok) return 'Current location';
+    const geo = (await res.json()) as {
+      city?: string;
+      locality?: string;
+      principalSubdivision?: string;
+      countryName?: string;
+    };
+    const place = geo.city || geo.locality || geo.principalSubdivision || '';
+    const country = geo.countryName || '';
+    if (place && country) return `${place}, ${country}`;
+    if (place) return place;
+    if (country) return country;
+  } catch {
+    // Graceful fallback if reverse geocoding is blocked or offline.
+  }
+  return 'Current location';
+}
+
+export async function fetchWeatherByCoords(
+  latitude: number,
+  longitude: number
+) {
+  const [current, city] = await Promise.all([
+    fetchForecastByCoords(latitude, longitude),
+    reverseGeocodeLabel(latitude, longitude),
+  ]);
+  return {
+    city,
+    temperature: current.temperature_2m,
+    apparentTemperature: current.apparent_temperature,
+    humidity: current.relative_humidity_2m,
+    label: WEATHER_LABELS[current.weather_code] || 'Current conditions',
+    source: 'gps' as const,
+    updatedAt: new Date().toISOString(),
+  };
+}
+
 async function fetchWeather(cityInput: string) {
   const city = cityInput.trim().slice(0, 100);
   if (!city) throw new Error('City is required');
@@ -99,25 +174,7 @@ async function fetchWeather(cityInput: string) {
   const place = geo.results?.[0];
   if (!place) throw new Error('City not found');
 
-  const forecastRes = await fetch(
-    'https://api.open-meteo.com/v1/forecast?latitude=' +
-      place.latitude +
-      '&longitude=' +
-      place.longitude +
-      '&current=temperature_2m,relative_humidity_2m,apparent_temperature,weather_code&timezone=auto'
-  );
-  if (!forecastRes.ok) throw new Error('Forecast unavailable');
-
-  const data = (await forecastRes.json()) as {
-    current?: {
-      temperature_2m: number;
-      relative_humidity_2m: number;
-      apparent_temperature: number;
-      weather_code: number;
-    };
-  };
-  const current = data.current;
-  if (!current) throw new Error('Weather unavailable');
+  const current = await fetchForecastByCoords(place.latitude, place.longitude);
 
   return {
     city: place.name + (place.country ? ', ' + place.country : ''),
@@ -125,7 +182,28 @@ async function fetchWeather(cityInput: string) {
     apparentTemperature: current.apparent_temperature,
     humidity: current.relative_humidity_2m,
     label: WEATHER_LABELS[current.weather_code] || 'Current conditions',
+    source: 'city' as const,
+    updatedAt: new Date().toISOString(),
   };
+}
+
+const DEVICE_UID_KEY = 'stayfit_device_uid';
+
+function getOrCreateDeviceUserId(): string {
+  try {
+    const existing = window.localStorage.getItem(DEVICE_UID_KEY);
+    if (existing && /^[a-zA-Z0-9_-]{8,64}$/.test(existing)) {
+      return existing;
+    }
+    const generated =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? 'u_' + crypto.randomUUID().replace(/-/g, '').slice(0, 20)
+        : 'u_' + Math.random().toString(36).slice(2, 12) + Date.now().toString(36);
+    window.localStorage.setItem(DEVICE_UID_KEY, generated);
+    return generated;
+  } catch {
+    return 'local-user';
+  }
 }
 
 export const auth = {
@@ -143,7 +221,7 @@ export const auth = {
         ? savedProfile.name
         : '';
     safeSetJSON(SESSION_KEY, {
-      userId: 'local-user',
+      userId: getOrCreateDeviceUserId(),
       name: existingName,
     });
     window.location.reload();
@@ -199,7 +277,9 @@ export const api = {
       const merged = { ...existing, ...cleaned };
       safeSetJSON(PROFILE_KEY, merged);
       safeSetJSON(SESSION_KEY, {
-        userId: 'local-user',
+        userId:
+          safeGetJSON<AppUser | null>(SESSION_KEY, null)?.userId ||
+          getOrCreateDeviceUserId(),
         name: cleaned.name,
       });
       return { data: { saved: true, profile: merged } as T };

@@ -1,13 +1,43 @@
 import { useEffect, useState } from 'react';
-import { auth, api, notifications } from './lib/appdeploy-client';
+import { auth, api, fetchWeatherByCoords, notifications } from './lib/appdeploy-client';
+import { trackEvent } from './lib/analytics-client';
 import CoachChat, { type ChatMessage } from './components/CoachChat';
 import { ExerciseDemo, MuscleSketch } from './components/ExerciseMedia';
 import ProgrammesView from './components/ProgrammesView';
-import MembershipView, {
-  type EntitlementSnapshot,
-} from './components/MembershipView';
+import { type EntitlementSnapshot } from './components/MembershipView';
+import UpgradeInterestCard from './components/UpgradeInterestCard';
+import OwnerReportsView from './components/OwnerReportsView';
+import LeaderboardView from './components/LeaderboardView';
+import StepsChallengesView from './components/StepsChallengesView';
+import PersonalBackupCard from './components/PersonalBackupCard';
+import WorkoutRemindersCard from './components/WorkoutRemindersCard';
+import HealthSyncCard from './components/HealthSyncCard';
+import MobileWorkoutTimer from './components/MobileWorkoutTimer';
+import MobileBottomNav from './components/MobileBottomNav';
+import QuickTrackBar from './components/QuickTrackBar';
+import { AppBootSkeleton } from './components/SkeletonCards';
 import PWAInstallButton from './components/PWAInstallButton';
 import OfflineIndicator from './components/OfflineIndicator';
+import {
+  createDefaultStepsState,
+  getTodayKey,
+  loadStepsState,
+  saveStepsState,
+  type StepsState,
+} from './lib/steps-store';
+import {
+  createDefaultReminder,
+  dispatchDeviceNotification,
+  loadReminderSchedule,
+  saveReminderSchedule,
+  type WorkoutReminderSchedule,
+} from './lib/reminders-store';
+import {
+  clearTrainingDraft,
+  loadTrainingDraft,
+  saveTrainingDraft,
+} from './lib/training-draft';
+import { saveProgrammeOffline } from './lib/offline-programmes';
 import {
   getDefaultProgramme,
   type FitnessLevel,
@@ -35,6 +65,7 @@ import {
   CloudSun,
   Droplets,
   Dumbbell,
+  Footprints,
   HeartPulse,
   LogOut,
   Moon,
@@ -51,10 +82,11 @@ import {
   CheckCircle2,
   MessageCircle,
   LayoutGrid,
-  Crown,
+  BarChart3,
+  MapPin,
+  Trophy,
   ChevronDown,
   ChevronUp,
-  Lock,
 } from 'lucide-react';
 import { Timer } from 'lucide-react';
 type Profile = {
@@ -111,8 +143,10 @@ const nav = [
   ['programmes', 'Programmes', LayoutGrid],
   ['training', 'My training', Dumbbell],
   ['progress', 'Body progress', TrendingUp],
+  ['challenges', 'Challenges', Footprints],
+  ['leaderboard', 'Leaderboard', Trophy],
   ['wellness', 'Wellness', HeartPulse],
-  ['membership', 'Membership', Crown],
+  ['reports', 'Usage reports', BarChart3],
   ['profile', 'My profile', UserRound],
 ] as const;
 
@@ -130,6 +164,8 @@ export default function App() {
     [page, setPage] = useState('overview'),
     [onboard, setOnboard] = useState(false),
     [weather, setWeather] = useState<any>(null),
+    [weatherLoading, setWeatherLoading] = useState(false),
+    [weatherHint, setWeatherHint] = useState(''),
     [notice, setNotice] = useState(''),
     [water, setWater] = useState(0),
     [coachOpen, setCoachOpen] = useState(false),
@@ -156,7 +192,14 @@ export default function App() {
       running: boolean;
       finished: boolean;
     } | null>(null),
-    [sessionLogged, setSessionLogged] = useState(false);
+    [sessionLogged, setSessionLogged] = useState(false),
+    [stepsState, setStepsState] = useState<StepsState>(createDefaultStepsState),
+    [setsDoneByExercise, setSetsDoneByExercise] = useState<Record<string, number>>({}),
+    [focusTimerOpen, setFocusTimerOpen] = useState(false),
+    [focusTimerExId, setFocusTimerExId] = useState<string | null>(null),
+    [reminderSchedule, setReminderSchedule] = useState<WorkoutReminderSchedule>(
+      createDefaultReminder
+    );
 
   const routine = activeProgramme.exercises.map(ex => {
     const rx = ex.prescriptionByLevel[activeLevel];
@@ -193,8 +236,18 @@ export default function App() {
               setOnboard(true);
             }
             setLogs(a[1].data.logs || []);
+            trackEvent(u.userId, 'app_open');
             const loadedMemory = loadCoachMemory(u.userId);
             setCoachMemory(loadedMemory);
+            setStepsState(loadStepsState(u.userId));
+            setReminderSchedule(loadReminderSchedule(u.userId));
+            const draft = loadTrainingDraft(u.userId);
+            if (draft) {
+              if (draft.programme) setActiveProgramme(draft.programme);
+              setActiveLevel(draft.level);
+              setCompletedExercises(draft.completedExercises);
+              setSetsDoneByExercise(draft.setsDoneByExercise);
+            }
             const cached = loadCachedNudge(u.userId);
             if (cached) setAiNudge(cached);
             void loadEntitlements(u.userId);
@@ -222,6 +275,47 @@ export default function App() {
       setNotice(p.notification?.title || 'Stay Fit reminder')
     );
   }, [user]);
+  // Check scheduled workout reminders while Stay Fit is open
+  useEffect(() => {
+    if (!user || !reminderSchedule.enabled) return;
+    const checkDue = () => {
+      const now = new Date();
+      const todayKey = getTodayKey(now);
+      if (reminderSchedule.lastFiredDate === todayKey) return;
+      if (!reminderSchedule.days.includes(now.getDay())) return;
+      const [hStr, mStr] = reminderSchedule.time.split(':');
+      const hh = Number(hStr);
+      const mm = Number(mStr);
+      if (!Number.isFinite(hh) || !Number.isFinite(mm)) return;
+      const nowMins = now.getHours() * 60 + now.getMinutes();
+      const targetMins = hh * 60 + mm;
+      if (nowMins >= targetMins && nowMins - targetMins <= 15) {
+        const nextSched = { ...reminderSchedule, lastFiredDate: todayKey };
+        setReminderSchedule(nextSched);
+        saveReminderSchedule(user.userId, nextSched);
+        const body = reminderSchedule.hydrationCue
+          ? 'Your zero-equipment Stay Fit session is ready — bring water and floor space.'
+          : 'Your zero-equipment Stay Fit session is ready when you are.';
+        void dispatchDeviceNotification(reminderSchedule.title, body);
+        setNotice(`Reminder: ${reminderSchedule.title}`);
+      }
+    };
+    checkDue();
+    const timerId = window.setInterval(checkDue, 30_000);
+    return () => window.clearInterval(timerId);
+  }, [user, reminderSchedule]);
+  // Persist active workout draft locally so phone locks/refreshes never lose progress
+  useEffect(() => {
+    if (!user) return;
+    saveTrainingDraft(user.userId, {
+      programmeId: activeProgramme.id,
+      programme: activeProgramme,
+      level: activeLevel,
+      completedExercises,
+      setsDoneByExercise,
+      updatedAt: new Date().toISOString(),
+    });
+  }, [user, activeProgramme, activeLevel, completedExercises, setsDoneByExercise]);
   useEffect(() => {
     if (!timer?.running) return;
     const interval = window.setInterval(() => {
@@ -253,18 +347,64 @@ export default function App() {
     return () => window.clearInterval(interval);
   }, [timer?.running, timer?.exerciseId, activeProgramme.id, activeLevel]);
   useEffect(() => {
-    if (user && profile.city) loadWeather();
-  }, [user, profile.city]);
+    if (!user) return;
+    void loadWeather();
+    const onVisibility = () => {
+      if (document.visibilityState !== 'visible') return;
+      const last = weather?.updatedAt ? new Date(weather.updatedAt).getTime() : 0;
+      if (!last || Date.now() - last > 15 * 60 * 1000) {
+        void loadWeather();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
+  }, [user]);
   const change = (k: keyof Profile, v: string | boolean) =>
     setForm(p => ({ ...p, [k]: v }));
-  async function loadWeather() {
-    try {
-      const r = await api.get('/api/weather', {
-        params: { city: profile.city },
+  function getDevicePosition(): Promise<GeolocationPosition> {
+    return new Promise((resolve, reject) => {
+      if (typeof navigator === 'undefined' || !navigator.geolocation) {
+        reject(new Error('Geolocation unavailable'));
+        return;
+      }
+      navigator.geolocation.getCurrentPosition(resolve, reject, {
+        enableHighAccuracy: false,
+        timeout: 9000,
+        maximumAge: 300000,
       });
-      setWeather(r.data);
-    } catch {
-      setWeather(null);
+    });
+  }
+  async function loadWeather() {
+    setWeatherLoading(true);
+    setWeatherHint('');
+    try {
+      try {
+        const pos = await getDevicePosition();
+        const live = await fetchWeatherByCoords(
+          pos.coords.latitude,
+          pos.coords.longitude
+        );
+        setWeather(live);
+        return;
+      } catch {
+        setWeatherHint(
+          'Location access is off — showing your saved profile city instead.'
+        );
+      }
+      if (profile.city) {
+        try {
+          const r = await api.get('/api/weather', {
+            params: { city: profile.city },
+          });
+          setWeather(r.data);
+        } catch {
+          setWeather(null);
+        }
+      } else {
+        setWeather(null);
+      }
+    } finally {
+      setWeatherLoading(false);
     }
   }
   async function save() {
@@ -293,12 +433,58 @@ export default function App() {
     try {
       await api.post('/api/logs', item);
       setLogs(p => [item, ...p]);
+      if (kind !== 'workout') {
+        trackEvent(user?.userId || 'local-user', 'progress_logged', {
+          city: weather?.city || profile.city || undefined,
+        });
+      }
       setNotice('Progress saved to your private timeline.');
     } catch {
       setNotice('Could not save this entry. Try again.');
     }
   }
+  function handleRestoreBackup(restored: {
+    profile?: Partial<Profile>;
+    logs?: Log[];
+    water?: number;
+    stepsState?: StepsState;
+  }) {
+    if (restored.profile) {
+      const merged = { ...profile, ...restored.profile };
+      setProfile(merged);
+      setForm(merged);
+      setActiveLevel(normalizeLevel(merged.level));
+      try {
+        window.localStorage.setItem('stayfit_profile', JSON.stringify(merged));
+      } catch {
+        // Ignore storage quota errors.
+      }
+    }
+    if (Array.isArray(restored.logs)) {
+      setLogs(restored.logs);
+      try {
+        window.localStorage.setItem(
+          'stayfit_logs',
+          JSON.stringify(restored.logs)
+        );
+      } catch {
+        // Ignore storage quota errors.
+      }
+    }
+    if (typeof restored.water === 'number') {
+      setWater(restored.water);
+    }
+    if (restored.stepsState) {
+      setStepsState(restored.stepsState);
+      saveStepsState(user?.userId || 'local-user', restored.stepsState);
+    }
+    setNotice('Your backup has been restored to this device.');
+  }
   const userId = user?.userId || 'local-user';
+  function handleStepsChange(next: StepsState) {
+    setStepsState(next);
+    saveStepsState(userId, next);
+  }
   const nextExercise =
     routine.find(item => !completedExercises.includes(item.id))?.name || null;
   const instantNudge = buildInstantNudge(coachMemory, {
@@ -309,7 +495,7 @@ export default function App() {
     completedCount: completedExercises.length,
     totalRoutines: routine.length,
     weatherTemp: weather && typeof weather.temperature === 'number' ? weather.temperature : null,
-    city: profile.city,
+    city: weather?.city || profile.city,
     nextExercise,
   });
   const activeNudge = aiNudge || instantNudge;
@@ -345,14 +531,42 @@ export default function App() {
     programme: WorkoutProgramme,
     level: FitnessLevel
   ) {
+    saveProgrammeOffline(programme);
     setActiveProgramme(programme);
     setActiveLevel(level);
     setCompletedExercises([]);
+    setSetsDoneByExercise({});
     setSessionLogged(false);
     setTimer(null);
     setExpandedExerciseId(null);
     setPage('training');
-    setNotice(`${programme.title} loaded for ${level} level.`);
+    trackEvent(userId, 'workout_started', {
+      programmeId: programme.id,
+      programmeTitle: programme.title,
+      level,
+      city: weather?.city || profile.city || undefined,
+    });
+    setNotice(`${programme.title} loaded for ${level} level (saved offline).`);
+  }
+  function handleReminderChange(next: WorkoutReminderSchedule) {
+    setReminderSchedule(next);
+    saveReminderSchedule(userId, next);
+  }
+  function openFocusTimer(exerciseId?: string | null) {
+    setFocusTimerExId(exerciseId || null);
+    setFocusTimerOpen(true);
+  }
+  function markExerciseCompleteById(exerciseId: string, exerciseName: string) {
+    setCompletedExercises(current =>
+      current.includes(exerciseId) ? current : [...current, exerciseId]
+    );
+    setTimer(null);
+    trackEvent(userId, 'exercise_completed', {
+      programmeId: activeProgramme.id,
+      programmeTitle: activeProgramme.title,
+      level: activeLevel,
+    });
+    setNotice(getActionToast(coachMemory, 'exercise_done', exerciseName));
   }
 
   async function refreshCoachNudge(memoryOverride?: CoachMemory) {
@@ -444,12 +658,7 @@ export default function App() {
       );
     }
   }
-  if (loading)
-    return (
-      <div className="loading">
-        <b>S.</b>Preparing your coaching space…
-      </div>
-    );
+  if (loading) return <AppBootSkeleton />;
   if (!user)
     return (
       <main className="auth">
@@ -501,8 +710,28 @@ export default function App() {
       </main>
     );
   const workouts = logs.filter(x => x.kind === 'workout').length;
+  const todaySteps = Math.max(0, Math.round(stepsState.byDate[getTodayKey()] || 0));
+  const nowDate = new Date();
+  const weekStartUtc = new Date(
+    Date.UTC(nowDate.getUTCFullYear(), nowDate.getUTCMonth(), nowDate.getUTCDate())
+  );
+  weekStartUtc.setUTCDate(weekStartUtc.getUTCDate() - ((weekStartUtc.getUTCDay() + 6) % 7));
+  const weekStartMs = weekStartUtc.getTime();
+  const workoutsThisWeek = logs.filter(x => {
+    if (x.kind !== 'workout') return false;
+    const t = Date.parse(x.date);
+    return Number.isFinite(t) && t >= weekStartMs;
+  }).length;
   return (
     <div className="shell">
+      {menu && (
+        <button
+          type="button"
+          className="sidebar-backdrop"
+          aria-label="Close navigation menu"
+          onClick={() => setMenu(false)}
+        />
+      )}
       <aside className={menu ? 'sidebar open' : 'sidebar'}>
         <div className="brand">
           <b>S</b> stay fit<span>.</span>
@@ -638,12 +867,19 @@ export default function App() {
                   View progress →
                 </button>
               </div>
-              <div className="metrics">
+              <div className="metrics five">
                 <Metric
                   icon={<Dumbbell />}
                   label="Workouts logged"
                   value={String(workouts)}
                   note="Sessions completed"
+                />
+                <Metric
+                  icon={<Footprints />}
+                  label="Daily steps"
+                  value={todaySteps.toLocaleString()}
+                  note={`of ${stepsState.dailyGoal.toLocaleString()} goal`}
+                  click={() => setPage('challenges')}
                 />
                 <Metric
                   icon={<Droplets />}
@@ -664,10 +900,42 @@ export default function App() {
                 <Metric
                   icon={<CalendarDays />}
                   label="Training rhythm"
-                  value={Math.min(workouts, 7) + '/7'}
+                  value={Math.min(workoutsThisWeek, 7) + '/7'}
                   note="Sessions logged this week"
                 />
               </div>
+              <QuickTrackBar
+                onAddWater={() => {
+                  setWater(w => w + 250);
+                  setNotice(getActionToast(coachMemory, 'water'));
+                }}
+                onAddSteps={amt => {
+                  const todayKey = getTodayKey();
+                  const cur = stepsState.byDate[todayKey] || 0;
+                  const nextTotal = cur + amt;
+                  const hitNow = nextTotal >= stepsState.dailyGoal;
+                  const alreadyAwarded = stepsState.awardedGoalDates.includes(todayKey);
+                  handleStepsChange({
+                    ...stepsState,
+                    byDate: { ...stepsState.byDate, [todayKey]: nextTotal },
+                    awardedGoalDates:
+                      hitNow && !alreadyAwarded
+                        ? [...stepsState.awardedGoalDates, todayKey]
+                        : stepsState.awardedGoalDates,
+                  });
+                  if (hitNow && !alreadyAwarded) {
+                    trackEvent(userId, 'step_goal_completed');
+                    setNotice(`Daily step target reached (${nextTotal.toLocaleString()} steps)! +15 leaderboard pts.`);
+                  } else {
+                    setNotice(`+${amt} steps logged (${nextTotal.toLocaleString()} today).`);
+                  }
+                }}
+                onOpenTimer={() => {
+                  setPage('training');
+                  openFocusTimer(null);
+                }}
+                onQuickLog={log}
+              />
               <div className="columns">
                 <section className="panel">
                   <small> A GOOD PLACE TO BEGIN</small>
@@ -706,18 +974,30 @@ export default function App() {
                           ? Math.round(weather.temperature) +
                             '°C · ' +
                             weather.label
-                          : 'Local conditions'}
+                          : weatherLoading
+                            ? 'Checking live location…'
+                            : 'Local conditions'}
                       </b>
                       <span>
-                        {weather
-                          ? weather.city +
-                            ' · humidity ' +
-                            weather.humidity +
-                            '%'
-                          : 'Add your city to check weather'}
+                        {weather ? (
+                          <>
+                            <MapPin size={11} style={{ display: 'inline', verticalAlign: '-1px', marginRight: 3 }} />
+                            {weather.city}
+                            {weather.source === 'gps' ? ' (Live GPS)' : ' (Saved city)'}
+                            {' · humidity ' + weather.humidity + '%'}
+                          </>
+                        ) : (
+                          'Allow location access for live travel weather'
+                        )}
                       </span>
                     </div>
-                    <button onClick={loadWeather}>↻</button>
+                    <button
+                      onClick={() => void loadWeather()}
+                      title="Refresh weather from current location"
+                      disabled={weatherLoading}
+                    >
+                      ↻
+                    </button>
                   </div>
                   <Tip
                     icon={<Droplets />}
@@ -779,24 +1059,38 @@ export default function App() {
                   </span>
                 </button>
               )}
+              <UpgradeInterestCard userId={userId} />
             </>
           )}
           {page === 'programmes' && (
-            <ProgrammesView
+            <>
+              <ProgrammesView
+                userId={userId}
+                level={activeLevel}
+                activeProgrammeId={activeProgramme.id}
+                onStartProgramme={handleStartProgramme}
+                onOpenMembership={() => setPage('overview')}
+              />
+              <UpgradeInterestCard userId={userId} compact />
+            </>
+          )}
+          {page === 'challenges' && (
+            <StepsChallengesView
               userId={userId}
-              level={activeLevel}
-              activeProgrammeId={activeProgramme.id}
-              onStartProgramme={handleStartProgramme}
-              onOpenMembership={() => setPage('membership')}
+              state={stepsState}
+              onChange={handleStepsChange}
+              waterMl={water}
+              workoutsThisWeek={workoutsThisWeek}
+              onNotify={setNotice}
             />
           )}
-          {page === 'membership' && (
-            <MembershipView
+          {page === 'leaderboard' && (
+            <LeaderboardView
               userId={userId}
-              entitlements={entitlements}
-              onRefreshEntitlements={() => void loadEntitlements(userId)}
+              profileName={profile.name || user?.name || ''}
             />
           )}
+          {page === 'reports' && <OwnerReportsView />}
           {page === 'training' && (
             <>
               <Intro
@@ -834,12 +1128,19 @@ export default function App() {
               </div>
               <div className="workout-progress">
                 <div>
-                  <small>SESSION CHECKLIST · {activeLevel.toUpperCase()}</small>
+                  <small>SESSION CHECKLIST · {activeLevel.toUpperCase()} · SAVED OFFLINE</small>
                   <b>{completedExercises.length} of {routine.length} exercises complete</b>
                 </div>
                 <div className="progress-track">
                   <span style={{ width: (completedExercises.length / Math.max(1, routine.length)) * 100 + '%' }} />
                 </div>
+                <button
+                  type="button"
+                  className="primary compact focus-launch-btn"
+                  onClick={() => openFocusTimer(null)}
+                >
+                  <Timer size={14} /> Open mobile focus timer
+                </button>
               </div>
               <div className="training-layout">
                 <section className="routine-list">
@@ -961,11 +1262,50 @@ export default function App() {
                               </div>
                               {activeTimer?.finished && <p className="timer-finished">Timer sequence complete. Rest {exercise.restSeconds}s if needed, then mark this exercise complete.</p>}
                             </div>
-                            <button className={done ? 'complete-routine done' : 'complete-routine'} disabled={done} onClick={() => {
-                              setCompletedExercises(current => current.includes(exercise.id) ? current : [...current, exercise.id]);
-                              setTimer(null);
-                              setNotice(getActionToast(coachMemory, 'exercise_done', exercise.name));
-                            }}>
+                            <div className="set-tracker-row">
+                              <small>
+                                SETS LOGGED: {setsDoneByExercise[exercise.id] || 0} / {exercise.sets}
+                              </small>
+                              <div className="set-tracker-btns">
+                                <button
+                                  type="button"
+                                  className="outline compact"
+                                  disabled={(setsDoneByExercise[exercise.id] || 0) === 0}
+                                  onClick={() =>
+                                    setSetsDoneByExercise(prev => ({
+                                      ...prev,
+                                      [exercise.id]: Math.max(0, (prev[exercise.id] || 0) - 1),
+                                    }))
+                                  }
+                                >
+                                  −1 set
+                                </button>
+                                <button
+                                  type="button"
+                                  className="outline compact"
+                                  disabled={(setsDoneByExercise[exercise.id] || 0) >= exercise.sets}
+                                  onClick={() =>
+                                    setSetsDoneByExercise(prev => ({
+                                      ...prev,
+                                      [exercise.id]: Math.min(
+                                        exercise.sets,
+                                        (prev[exercise.id] || 0) + 1
+                                      ),
+                                    }))
+                                  }
+                                >
+                                  +1 set
+                                </button>
+                                <button
+                                  type="button"
+                                  className="outline compact"
+                                  onClick={() => openFocusTimer(exercise.id)}
+                                >
+                                  <Timer size={13} /> Focus timer
+                                </button>
+                              </div>
+                            </div>
+                            <button className={done ? 'complete-routine done' : 'complete-routine'} disabled={done} onClick={() => markExerciseCompleteById(exercise.id, exercise.name)}>
                               {done ? <><CheckCircle2 size={16} /> Completed</> : <>Mark exercise complete <Check size={16} /></>}
                             </button>
                           </div>
@@ -997,6 +1337,13 @@ export default function App() {
                   </section>
                   <button className="finish-workout" disabled={completedExercises.length !== routine.length || sessionLogged} onClick={async () => {
                     await log('workout', activeProgramme.title, `${activeLevel} · ${activeProgramme.durationMinutes} min`);
+                    trackEvent(userId, 'workout_completed', {
+                      programmeId: activeProgramme.id,
+                      programmeTitle: activeProgramme.title,
+                      level: activeLevel,
+                      city: weather?.city || profile.city || undefined,
+                    });
+                    clearTrainingDraft(userId);
                     setSessionLogged(true);
                     setNotice(getActionToast(coachMemory, 'workout_done'));
                   }}>
@@ -1005,6 +1352,19 @@ export default function App() {
                   {completedExercises.length !== routine.length && <p className="finish-hint">Complete each exercise above to unlock the final workout check-off.</p>}
                   <p className="safety">Stop if you feel pain, dizziness or unwell. Every Stay Fit movement is equipment-free; household supports are strictly optional.</p>
                 </aside>
+              </div>
+              <div className="mobile-sticky-timer-bar">
+                <div>
+                  <small>{completedExercises.length}/{routine.length} DONE</small>
+                  <b>{activeProgramme.title}</b>
+                </div>
+                <button
+                  type="button"
+                  className="primary compact"
+                  onClick={() => openFocusTimer(null)}
+                >
+                  <Timer size={15} /> Timer
+                </button>
               </div>
             </>
           )}
@@ -1072,50 +1432,38 @@ export default function App() {
               <section className="panel analytics-panel">
                 <div className="style-row-head">
                   <div>
-                    <small>ADVANCED ANALYTICS</small>
+                    <small>FULL ANALYTICS · FREE ACCESS YEAR</small>
                     <h3>Entry breakdown &amp; consistency trends</h3>
                   </div>
-                  {!entitlements?.entitlements.analytics && (
-                    <span className="tier-badge tier-plus">
-                      <Lock size={10} /> Plus &amp; Elite
-                    </span>
+                  <span className="tier-badge tier-free">Unlocked</span>
+                </div>
+                <div className="analytics-bars">
+                  {(['workout', 'measurement', 'weight', 'strength'] as const).map(
+                    kind => {
+                      const count = logs.filter(l => l.kind === kind).length;
+                      const max = Math.max(1, logs.length);
+                      return (
+                        <div className="analytics-row" key={kind}>
+                          <span>{kind}</span>
+                          <div className="progress-track">
+                            <span style={{ width: (count / max) * 100 + '%' }} />
+                          </div>
+                          <strong>{count}</strong>
+                        </div>
+                      );
+                    }
                   )}
                 </div>
-                {entitlements?.entitlements.analytics ? (
-                  <div className="analytics-bars">
-                    {(['workout', 'measurement', 'weight', 'strength'] as const).map(
-                      kind => {
-                        const count = logs.filter(l => l.kind === kind).length;
-                        const max = Math.max(1, logs.length);
-                        return (
-                          <div className="analytics-row" key={kind}>
-                            <span>{kind}</span>
-                            <div className="progress-track">
-                              <span style={{ width: (count / max) * 100 + '%' }} />
-                            </div>
-                            <strong>{count}</strong>
-                          </div>
-                        );
-                      }
-                    )}
-                  </div>
-                ) : (
-                  <div className="analytics-locked">
-                    <p className="muted">
-                      Detailed entry breakdowns, weekly volume trends, and
-                      long-term reports unlock on the <strong>Plus</strong> and{' '}
-                      <strong>Elite</strong> plans (verified on the backend).
-                    </p>
-                    <button
-                      type="button"
-                      className="outline compact"
-                      onClick={() => setPage('membership')}
-                    >
-                      <Crown size={14} /> Explore Membership
-                    </button>
-                  </div>
-                )}
               </section>
+              <PersonalBackupCard
+                userId={userId}
+                profile={profile}
+                logs={logs}
+                water={water}
+                coachMemory={coachMemory}
+                stepsState={stepsState}
+                onRestoreBackup={handleRestoreBackup}
+              />
             </>
           )}
           {page === 'wellness' && (
@@ -1127,26 +1475,31 @@ export default function App() {
               />
               <div className="columns">
                 <section className="panel">
-                  <small>LOCAL CONDITIONS</small>
+                  <small>LIVE LOCATION WEATHER</small>
                   <h3>Weather-aware guidance</h3>
                   <div className="weather-big">
                     {weather ? Math.round(weather.temperature) + '°' : '—'}{' '}
                     <span>
-                      {weather ? weather.label : 'Check local weather'}
+                      {weather ? weather.label : weatherLoading ? 'Locating…' : 'Check local weather'}
                     </span>
                   </div>
                   <p className="muted">
                     {weather
-                      ? weather.city +
-                        ' · feels like ' +
-                        Math.round(weather.apparentTemperature) +
-                        '°C · humidity ' +
-                        weather.humidity +
-                        '%'
-                      : 'Add your city in your profile to check conditions.'}
+                      ? `${weather.city}${weather.source === 'gps' ? ' · Live GPS' : ' · Saved city'} · feels like ${Math.round(weather.apparentTemperature)}°C · humidity ${weather.humidity}%`
+                      : 'Allow device location access so Stay Fit tracks weather automatically as you travel.'}
                   </p>
-                  <button className="outline full" onClick={loadWeather}>
-                    Refresh local weather
+                  {weatherHint && (
+                    <p className="muted" style={{ fontSize: 11, marginTop: -4 }}>
+                      {weatherHint}
+                    </p>
+                  )}
+                  <button
+                    className="outline full"
+                    disabled={weatherLoading}
+                    onClick={() => void loadWeather()}
+                  >
+                    <MapPin size={14} style={{ display: 'inline', verticalAlign: '-2px', marginRight: 5 }} />
+                    {weatherLoading ? 'Updating from location…' : 'Use current location'}
                   </button>
                   <p className="safety">
                     On very hot or humid days, reduce intensity, choose a cooler
@@ -1205,17 +1558,21 @@ export default function App() {
                     text="Gentle coordination and full relaxation matter. Stop if contractions cause pain or tension."
                   />
                 </section>
-                <section className="panel">
-                  <small>DEVICE REMINDERS</small>
-                  <h3>Gentle reminders, on your terms.</h3>
-                  <p className="muted">
-                    Enable push notifications on this device. Permission is
-                    managed by your browser.
-                  </p>
-                  <button className="primary full" onClick={enable}>
-                    <Bell size={16} /> Enable reminders
-                  </button>
-                </section>
+                <WorkoutRemindersCard
+                  schedule={reminderSchedule}
+                  onChange={handleReminderChange}
+                  durationMinutes={Number(profile.minutes) || activeProgramme.durationMinutes}
+                  onNotify={setNotice}
+                />
+              </div>
+              <div style={{ marginTop: 18 }}>
+                <HealthSyncCard
+                  stepsState={stepsState}
+                  onStepsChange={handleStepsChange}
+                  logs={logs}
+                  waterMl={water}
+                  onNotify={setNotice}
+                />
               </div>
             </>
           )}
@@ -1394,6 +1751,22 @@ export default function App() {
                   Save my profile <Check size={16} />
                 </button>
               </section>
+              <HealthSyncCard
+                stepsState={stepsState}
+                onStepsChange={handleStepsChange}
+                logs={logs}
+                waterMl={water}
+                onNotify={setNotice}
+              />
+              <PersonalBackupCard
+                userId={userId}
+                profile={profile}
+                logs={logs}
+                water={water}
+                coachMemory={coachMemory}
+                stepsState={stepsState}
+                onRestoreBackup={handleRestoreBackup}
+              />
             </>
           )}
         </div>
@@ -1479,6 +1852,33 @@ export default function App() {
         onMessagesChange={handleCoachMessagesChange}
         coachQuota={entitlements?.coachQuota || null}
         onQuotaChange={() => void loadEntitlements(userId)}
+      />
+      <MobileWorkoutTimer
+        open={focusTimerOpen}
+        onClose={() => setFocusTimerOpen(false)}
+        exercises={routine.map(ex => ({
+          id: ex.id,
+          name: ex.name,
+          phase: ex.phase,
+          prescription: ex.prescription,
+          sets: ex.sets,
+          reps: ex.reps,
+          pace: ex.pace,
+          restSeconds: ex.restSeconds,
+          cue: ex.steps[0] || ex.purpose,
+        }))}
+        initialExerciseId={focusTimerExId}
+        completedIds={completedExercises}
+        onMarkComplete={markExerciseCompleteById}
+      />
+      <MobileBottomNav
+        page={page}
+        onNavigate={next => {
+          setPage(next);
+          setMenu(false);
+          window.scrollTo({ top: 0, behavior: 'smooth' });
+        }}
+        onOpenMore={() => setMenu(true)}
       />
       <OfflineIndicator />
     </div>

@@ -3,10 +3,14 @@ import {
   CheckCircle2,
   ChevronRight,
   Clock,
+  CloudOff,
   Crown,
+  Download,
   Dumbbell,
   Lock,
+  RefreshCw,
   Sparkles,
+  Trash2,
 } from 'lucide-react';
 import type {
   FitnessLevel,
@@ -14,6 +18,16 @@ import type {
   WorkoutProgramme,
 } from '../../shared/programmes';
 import type { SubscriptionTier } from '../../shared/plans';
+import {
+  cacheProgrammeSummaries,
+  getOfflineProgramme,
+  loadCachedProgrammeSummaries,
+  loadOfflineProgrammes,
+  removeOfflineProgramme,
+  saveProgrammeOffline,
+  type OfflineProgrammeEntry,
+} from '../lib/offline-programmes';
+import { ProgrammeSkeletonGrid } from './SkeletonCards';
 
 export default function ProgrammesView({
   userId,
@@ -29,10 +43,15 @@ export default function ProgrammesView({
   onOpenMembership: () => void;
 }) {
   const [summaries, setSummaries] = useState<ProgrammeSummary[]>([]);
-  const [currentTier, setCurrentTier] = useState<SubscriptionTier>('free');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
-  const [tierFilter, setTierFilter] = useState<'all' | 'unlocked'>('all');
+  const [offlineMode, setOfflineMode] = useState(false);
+  const [savedOnly, setSavedOnly] = useState(false);
+  const [offlineMap, setOfflineMap] = useState<Record<string, OfflineProgrammeEntry>>(
+    loadOfflineProgrammes
+  );
+  const [savingAll, setSavingAll] = useState(false);
+  const [savingId, setSavingId] = useState<string | null>(null);
   const [selectedLevel, setSelectedLevel] = useState<FitnessLevel>(level);
   const [preview, setPreview] = useState<WorkoutProgramme | null>(null);
   const [lockedNotice, setLockedNotice] = useState<{
@@ -40,6 +59,7 @@ export default function ProgrammesView({
     requiredTier: string;
   } | null>(null);
   const [openingId, setOpeningId] = useState<string | null>(null);
+  const [reloadTick, setReloadTick] = useState(0);
 
   useEffect(() => {
     setSelectedLevel(level);
@@ -48,6 +68,7 @@ export default function ProgrammesView({
   useEffect(() => {
     let live = true;
     setLoading(true);
+    setError('');
     fetch('/api/programmes', {
       headers: { 'x-stayfit-user': userId },
     })
@@ -58,11 +79,38 @@ export default function ProgrammesView({
           programmes: ProgrammeSummary[];
         };
         if (!live) return;
-        setCurrentTier(data.currentTier || 'free');
-        setSummaries(data.programmes || []);
+        const list = data.programmes || [];
+        setSummaries(list);
+        cacheProgrammeSummaries(list);
+        setOfflineMode(false);
       })
       .catch(err => {
-        if (live) {
+        if (!live) return;
+        const cached = loadCachedProgrammeSummaries();
+        const savedEntries: ProgrammeSummary[] = Object.values(
+          loadOfflineProgrammes()
+        ).map(entry => {
+          const p = entry.programme;
+          return {
+            id: p.id,
+            title: p.title,
+            subtitle: p.subtitle,
+            category: p.category,
+            description: p.description,
+            durationMinutes: p.durationMinutes,
+            frequencyLabel: p.frequencyLabel,
+            equipment: p.equipment,
+            exerciseCount: p.exercises.length,
+            phases: Array.from(new Set(p.exercises.map(ex => ex.phase))),
+            requiredTier: p.requiredTier,
+            locked: false,
+          };
+        });
+        if (cached.length > 0 || savedEntries.length > 0) {
+          setSummaries(cached.length >= savedEntries.length ? cached : savedEntries);
+          setOfflineMode(true);
+          setError('');
+        } else {
           setError(
             err instanceof Error ? err.message : 'Unable to load library.'
           );
@@ -74,74 +122,165 @@ export default function ProgrammesView({
     return () => {
       live = false;
     };
-  }, [userId]);
+  }, [userId, reloadTick]);
+
+  async function fetchFullProgramme(summaryId: string): Promise<WorkoutProgramme> {
+    const res = await fetch(`/api/programmes/${encodeURIComponent(summaryId)}`, {
+      headers: { 'x-stayfit-user': userId },
+    });
+    const data = await res.json();
+    if (res.status === 403) {
+      const err = new Error(
+        data.error || 'Upgrade your membership tier to unlock this programme.'
+      ) as Error & { status?: number; requiredTier?: string };
+      err.status = 403;
+      err.requiredTier = data.requiredTier;
+      throw err;
+    }
+    if (!res.ok) {
+      throw new Error(data.error || 'Could not open this programme.');
+    }
+    return data.programme as WorkoutProgramme;
+  }
 
   async function handleSelectProgramme(summary: ProgrammeSummary) {
     setLockedNotice(null);
     setError('');
     setOpeningId(summary.id);
     try {
-      const res = await fetch(`/api/programmes/${encodeURIComponent(summary.id)}`, {
-        headers: { 'x-stayfit-user': userId },
-      });
-      const data = await res.json();
-      if (res.status === 403) {
+      const programme = await fetchFullProgramme(summary.id);
+      setPreview(programme);
+      setOfflineMode(false);
+    } catch (err) {
+      const typed = err as Error & { status?: number; requiredTier?: string };
+      if (typed.status === 403) {
         setPreview(null);
         setLockedNotice({
-          message:
-            data.error ||
-            'Upgrade your membership tier to unlock this programme.',
-          requiredTier: data.requiredTier || summary.requiredTier,
+          message: typed.message,
+          requiredTier: typed.requiredTier || summary.requiredTier,
         });
         return;
       }
-      if (!res.ok) {
-        throw new Error(data.error || 'Could not open this programme.');
+      const saved = getOfflineProgramme(summary.id);
+      if (saved) {
+        setPreview(saved);
+        setOfflineMode(true);
+      } else {
+        setError(
+          err instanceof Error
+            ? `${err.message} Save programmes while online for offline workouts.`
+            : 'Unable to open programme.'
+        );
       }
-      setPreview(data.programme as WorkoutProgramme);
-    } catch (err) {
-      setError(
-        err instanceof Error ? err.message : 'Unable to open programme.'
-      );
     } finally {
       setOpeningId(null);
     }
   }
 
-  const visible =
-    tierFilter === 'unlocked'
-      ? summaries.filter(item => !item.locked)
-      : summaries;
+  async function toggleSaveOffline(summaryId: string) {
+    if (offlineMap[summaryId]) {
+      setOfflineMap(removeOfflineProgramme(summaryId));
+      return;
+    }
+    setSavingId(summaryId);
+    setError('');
+    try {
+      const programme = await fetchFullProgramme(summaryId);
+      setOfflineMap(saveProgrammeOffline(programme));
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Connect to the internet to save this programme offline.'
+      );
+    } finally {
+      setSavingId(null);
+    }
+  }
+
+  async function handleSaveAllOffline() {
+    if (summaries.length === 0) return;
+    setSavingAll(true);
+    setError('');
+    let nextMap = offlineMap;
+    let failed = 0;
+    for (const s of summaries) {
+      if (nextMap[s.id]) continue;
+      try {
+        const programme = await fetchFullProgramme(s.id);
+        nextMap = saveProgrammeOffline(programme);
+        setOfflineMap(nextMap);
+      } catch {
+        failed += 1;
+      }
+    }
+    if (failed > 0) {
+      setError(`Could not save ${failed} programme(s) right now. Check your connection and retry.`);
+    }
+    setSavingAll(false);
+  }
+
+  const savedCount = Object.keys(offlineMap).length;
+  const visible = savedOnly
+    ? summaries.filter(item => Boolean(offlineMap[item.id]))
+    : summaries;
 
   return (
     <>
       <div className="intro">
-        <small>ZERO-EQUIPMENT HOME LIBRARY · 8 CATEGORIES</small>
+        <small>FREE ACCESS YEAR · OFFLINE-READY HOME LIBRARY</small>
         <h1>Programmes built for real homes.</h1>
         <p>
-          Every session uses only your bodyweight and ordinary floor space — no
-          gym, dumbbells, bands, or machines required.
+          Every programme is free with zero equipment. Save favourites offline so
+          you can train anytime — even with weak signal or airplane mode.
         </p>
       </div>
+
+      {offlineMode && (
+        <div className="offline-library-banner" role="status">
+          <div>
+            <CloudOff size={16} />
+            <span>
+              Viewing cached offline library ({savedCount} full workout
+              {savedCount === 1 ? '' : 's'} saved on this device).
+            </span>
+          </div>
+          <button
+            type="button"
+            className="outline compact"
+            onClick={() => setReloadTick(t => t + 1)}
+          >
+            <RefreshCw size={13} /> Retry online
+          </button>
+        </div>
+      )}
 
       <div className="library-toolbar">
         <div className="filter-pills">
           <button
             type="button"
-            className={tierFilter === 'all' ? 'filter-pill active' : 'filter-pill'}
-            onClick={() => setTierFilter('all')}
+            className={!savedOnly ? 'filter-pill active' : 'filter-pill'}
+            onClick={() => setSavedOnly(false)}
           >
-            All categories ({summaries.length})
+            All ({summaries.length})
           </button>
           <button
             type="button"
-            className={
-              tierFilter === 'unlocked' ? 'filter-pill active' : 'filter-pill'
-            }
-            onClick={() => setTierFilter('unlocked')}
+            className={savedOnly ? 'filter-pill active' : 'filter-pill'}
+            onClick={() => setSavedOnly(true)}
           >
-            Unlocked on {currentTier} ({summaries.filter(s => !s.locked).length})
+            <Download size={12} /> Saved offline ({savedCount})
           </button>
+          {summaries.length > savedCount && !offlineMode && (
+            <button
+              type="button"
+              className="outline compact"
+              disabled={savingAll}
+              onClick={() => void handleSaveAllOffline()}
+            >
+              <Download size={13} /> {savingAll ? 'Saving all…' : 'Save all offline'}
+            </button>
+          )}
         </div>
 
         <div className="level-switch" aria-label="Preview difficulty level">
@@ -163,8 +302,15 @@ export default function ProgrammesView({
       </div>
 
       {error && (
-        <div className="chat-error" role="alert">
+        <div className="chat-error retry-error-row" role="alert">
           <p>{error}</p>
+          <button
+            type="button"
+            className="outline compact"
+            onClick={() => setReloadTick(t => t + 1)}
+          >
+            <RefreshCw size={13} /> Retry
+          </button>
         </div>
       )}
 
@@ -173,7 +319,7 @@ export default function ProgrammesView({
           <div>
             <Lock size={17} />
             <div>
-              <b>{lockedNotice.requiredTier.toUpperCase()} tier programme</b>
+              <b>{lockedNotice.requiredTier.toUpperCase()} programme</b>
               <p>{lockedNotice.message}</p>
             </div>
           </div>
@@ -182,19 +328,37 @@ export default function ProgrammesView({
             className="primary compact"
             onClick={onOpenMembership}
           >
-            <Crown size={14} /> View membership plans
+            <Crown size={14} /> Share plan interest
           </button>
         </div>
       )}
 
       {loading ? (
-        <div className="panel">
-          <p className="muted">Loading zero-equipment programme library…</p>
+        <ProgrammeSkeletonGrid count={6} />
+      ) : visible.length === 0 ? (
+        <div className="panel offline-empty">
+          <Download size={24} />
+          <h3>{savedOnly ? 'No offline programmes saved yet' : 'No programmes found'}</h3>
+          <p className="muted">
+            {savedOnly
+              ? 'Tap “Save offline” on any programme card so it stays ready without internet.'
+              : 'Reconnect and tap Retry to reload the Stay Fit library.'}
+          </p>
+          {savedOnly && (
+            <button
+              type="button"
+              className="primary compact"
+              onClick={() => setSavedOnly(false)}
+            >
+              Browse all programmes
+            </button>
+          )}
         </div>
       ) : (
         <div className="programme-grid">
           {visible.map(item => {
             const isActive = item.id === activeProgrammeId;
+            const isSaved = Boolean(offlineMap[item.id]);
             return (
               <article
                 key={item.id}
@@ -202,12 +366,19 @@ export default function ProgrammesView({
               >
                 <div className="programme-card-top">
                   <span className="programme-category">{item.category}</span>
-                  <span
-                    className={`tier-badge tier-${item.requiredTier}`}
-                  >
-                    {item.locked && <Lock size={10} />}
-                    {item.requiredTier}
-                  </span>
+                  <div className="card-badge-group">
+                    {isSaved && (
+                      <span className="offline-saved-badge">
+                        <CheckCircle2 size={10} /> Offline
+                      </span>
+                    )}
+                    <span
+                      className={`tier-badge ${item.locked ? `tier-${item.requiredTier}` : 'tier-free'}`}
+                    >
+                      {item.locked && <Lock size={10} />}
+                      {item.locked ? item.requiredTier : 'Free'}
+                    </span>
+                  </div>
                 </div>
                 <h3>{item.title}</h3>
                 <p className="programme-sub">{item.description}</p>
@@ -221,13 +392,20 @@ export default function ProgrammesView({
                   <span>{item.frequencyLabel}</span>
                 </div>
                 <div className="programme-card-foot">
-                  {isActive ? (
-                    <span className="programme-active-tag">
-                      <CheckCircle2 size={13} /> Active plan
-                    </span>
-                  ) : (
-                    <span className="programme-eq-tag">No equipment</span>
-                  )}
+                  <button
+                    type="button"
+                    className={`offline-save-btn ${isSaved ? 'saved' : ''}`}
+                    disabled={savingId === item.id}
+                    onClick={() => void toggleSaveOffline(item.id)}
+                    aria-label={isSaved ? `Remove ${item.title} from offline` : `Save ${item.title} offline`}
+                  >
+                    {isSaved ? <Trash2 size={12} /> : <Download size={12} />}
+                    {savingId === item.id
+                      ? 'Saving…'
+                      : isSaved
+                        ? 'Saved'
+                        : 'Save offline'}
+                  </button>
                   <button
                     type="button"
                     className={
@@ -237,9 +415,9 @@ export default function ProgrammesView({
                     onClick={() => handleSelectProgramme(item)}
                   >
                     {openingId === item.id
-                      ? 'Checking…'
-                      : item.locked
-                        ? 'Unlock details'
+                      ? 'Opening…'
+                      : isActive
+                        ? 'Continue'
                         : 'Preview & start'}
                     <ChevronRight size={13} />
                   </button>
@@ -309,14 +487,23 @@ export default function ProgrammesView({
               <button
                 type="button"
                 className="outline"
-                onClick={() => setPreview(null)}
+                onClick={() => {
+                  if (offlineMap[preview.id]) {
+                    setOfflineMap(removeOfflineProgramme(preview.id));
+                  } else {
+                    setOfflineMap(saveProgrammeOffline(preview));
+                  }
+                }}
               >
-                Close
+                <Download size={15} />
+                {offlineMap[preview.id] ? 'Remove offline copy' : 'Save for offline'}
               </button>
               <button
                 type="button"
                 className="primary"
                 onClick={() => {
+                  // Auto-cache active workout so it stays available mid-session offline
+                  setOfflineMap(saveProgrammeOffline(preview));
                   onStartProgramme(preview, selectedLevel);
                   setPreview(null);
                 }}

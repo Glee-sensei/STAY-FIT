@@ -108,6 +108,21 @@ export default defineConfig({
               },
             },
           },
+          {
+            urlPattern: /\/api\/programmes(\/[^/]+)?$/i,
+            handler: 'NetworkFirst',
+            options: {
+              cacheName: 'stayfit-programmes-api',
+              networkTimeoutSeconds: 4,
+              expiration: {
+                maxEntries: 20,
+                maxAgeSeconds: 60 * 60 * 24 * 30,
+              },
+              cacheableResponse: {
+                statuses: [200],
+              },
+            },
+          },
         ],
       },
       devOptions: {
