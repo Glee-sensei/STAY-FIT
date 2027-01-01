@@ -6,6 +6,8 @@ import ProgrammesView from './components/ProgrammesView';
 import MembershipView, {
   type EntitlementSnapshot,
 } from './components/MembershipView';
+import PWAInstallButton from './components/PWAInstallButton';
+import OfflineIndicator from './components/OfflineIndicator';
 import {
   getDefaultProgramme,
   type FitnessLevel,
@@ -488,12 +490,14 @@ export default function App() {
           >
             Continue to Stay Fit <ChevronRight size={18} />
           </button>
+          <PWAInstallButton variant="auth" />
           <div className="privacy">
             <ShieldCheck size={17} /> Your measurements and coaching records are
             private.
           </div>
           {notice && <p>{notice}</p>}
         </section>
+        <OfflineIndicator />
       </main>
     );
   const workouts = logs.filter(x => x.kind === 'workout').length;
@@ -533,6 +537,7 @@ export default function App() {
               {getVibeBadgeLabel(coachMemory)} →
             </button>
           </div>
+          <PWAInstallButton variant="sidebar" />
           <button
             className="nav"
             onClick={() => auth.signOut().then(() => location.reload())}
@@ -555,6 +560,7 @@ export default function App() {
                 day: 'numeric',
               })}
             </span>
+            <PWAInstallButton variant="header" />
             <button
               type="button"
               className="header-coach-btn"
@@ -608,12 +614,15 @@ export default function App() {
                     A home-first plan shaped around your goals, energy and
                     everyday routine.
                   </p>
-                  <button
-                    className="hero-btn"
-                    onClick={() => setPage('training')}
-                  >
-                    Explore today's training <ArrowUpRight size={17} />
-                  </button>
+                  <div className="hero-actions">
+                    <button
+                      className="hero-btn"
+                      onClick={() => setPage('training')}
+                    >
+                      Explore today's training <ArrowUpRight size={17} />
+                    </button>
+                    <PWAInstallButton variant="hero" />
+                  </div>
                 </div>
                 <div className="hero-symbol">
                   <div>✳</div>
@@ -1471,6 +1480,7 @@ export default function App() {
         coachQuota={entitlements?.coachQuota || null}
         onQuotaChange={() => void loadEntitlements(userId)}
       />
+      <OfflineIndicator />
     </div>
   );
 }
