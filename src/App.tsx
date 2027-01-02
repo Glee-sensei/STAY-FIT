@@ -34,10 +34,12 @@ import {
 } from './lib/reminders-store';
 import {
   clearTrainingDraft,
+  isValidProgramme,
   loadTrainingDraft,
   saveTrainingDraft,
 } from './lib/training-draft';
 import { saveProgrammeOffline } from './lib/offline-programmes';
+import { safeRandomId } from './lib/safe-id';
 import {
   getDefaultProgramme,
   type FitnessLevel,
@@ -199,10 +201,22 @@ export default function App() {
     [focusTimerExId, setFocusTimerExId] = useState<string | null>(null),
     [reminderSchedule, setReminderSchedule] = useState<WorkoutReminderSchedule>(
       createDefaultReminder
-    );
+    ),
+    [signingIn, setSigningIn] = useState(false);
 
-  const routine = activeProgramme.exercises.map(ex => {
-    const rx = ex.prescriptionByLevel[activeLevel];
+  const safeProgramme = isValidProgramme(activeProgramme)
+    ? activeProgramme
+    : getDefaultProgramme();
+  const routine = safeProgramme.exercises.map(ex => {
+    const rx =
+      ex.prescriptionByLevel?.[activeLevel] ||
+      ex.prescriptionByLevel?.Beginner || {
+        label: 'Controlled pace',
+        sets: 3,
+        reps: 10,
+        pace: 30,
+        restSeconds: 30,
+      };
     return {
       ...ex,
       prescription: rx.label,
@@ -212,61 +226,75 @@ export default function App() {
       restSeconds: rx.restSeconds,
     };
   });
+
+  async function hydrateUserSession(u: { userId: string; name?: string }) {
+    setUser(u);
+    try {
+      const a = await Promise.all([
+        api.get('/api/profile'),
+        api.get('/api/logs'),
+      ]);
+      if (a[0]?.data?.profile) {
+        const p = { ...initial, ...a[0].data.profile };
+        setProfile(p);
+        setForm(p);
+        setActiveLevel(normalizeLevel(p.level));
+      } else {
+        setProfile({ ...initial, name: u.name || '' });
+        setForm({ ...initial, name: u.name || '' });
+        setOnboard(true);
+      }
+      setLogs(Array.isArray(a[1]?.data?.logs) ? a[1].data.logs : []);
+      trackEvent(u.userId, 'app_open');
+      const loadedMemory = loadCoachMemory(u.userId);
+      setCoachMemory(loadedMemory);
+      setStepsState(loadStepsState(u.userId));
+      setReminderSchedule(loadReminderSchedule(u.userId));
+      const draft = loadTrainingDraft(u.userId);
+      if (draft) {
+        if (draft.programme && isValidProgramme(draft.programme)) {
+          setActiveProgramme(draft.programme);
+        }
+        setActiveLevel(draft.level);
+        setCompletedExercises(draft.completedExercises);
+        setSetsDoneByExercise(draft.setsDoneByExercise);
+      }
+      const cached = loadCachedNudge(u.userId);
+      if (cached) setAiNudge(cached);
+      void loadEntitlements(u.userId);
+    } catch {
+      setNotice(
+        'Could not load your saved information. You can keep using Stay Fit or retry.'
+      );
+    }
+  }
+
   useEffect(() => {
     let live = true;
+    const safetyTimer = window.setTimeout(() => {
+      if (live) setLoading(false);
+    }, 6000);
     auth
       .getUser()
       .then(async u => {
         if (!live) return;
-        setUser(u);
         if (u) {
-          try {
-            const a = await Promise.all([
-              api.get('/api/profile'),
-              api.get('/api/logs'),
-            ]);
-            if (!live) return;
-            if (a[0].data.profile) {
-              const p = { ...initial, ...a[0].data.profile };
-              setProfile(p);
-              setForm(p);
-              setActiveLevel(normalizeLevel(p.level));
-            } else {
-              setForm({ ...initial, name: u.name || '' });
-              setOnboard(true);
-            }
-            setLogs(a[1].data.logs || []);
-            trackEvent(u.userId, 'app_open');
-            const loadedMemory = loadCoachMemory(u.userId);
-            setCoachMemory(loadedMemory);
-            setStepsState(loadStepsState(u.userId));
-            setReminderSchedule(loadReminderSchedule(u.userId));
-            const draft = loadTrainingDraft(u.userId);
-            if (draft) {
-              if (draft.programme) setActiveProgramme(draft.programme);
-              setActiveLevel(draft.level);
-              setCompletedExercises(draft.completedExercises);
-              setSetsDoneByExercise(draft.setsDoneByExercise);
-            }
-            const cached = loadCachedNudge(u.userId);
-            if (cached) setAiNudge(cached);
-            void loadEntitlements(u.userId);
-          } catch {
-            setNotice(
-              'Could not load your saved information. Refresh and try again.'
-            );
-          }
+          await hydrateUserSession(u);
         }
-        setLoading(false);
+        if (live) setLoading(false);
       })
       .catch(() => {
         if (live) {
           setLoading(false);
           setNotice('Sign-in could not be restored. Please try again.');
         }
+      })
+      .finally(() => {
+        window.clearTimeout(safetyTimer);
       });
     return () => {
       live = false;
+      window.clearTimeout(safetyTimer);
     };
   }, []);
   useEffect(() => {
@@ -424,7 +452,7 @@ export default function App() {
   }
   async function log(kind: string, label: string, value: string) {
     const item = {
-      id: crypto.randomUUID(),
+      id: safeRandomId(),
       kind,
       label,
       value,
@@ -690,14 +718,24 @@ export default function App() {
             your development over time.
           </p>
           <button
+            type="button"
             className="primary wide"
-            onClick={() =>
-              auth
-                .signInWithRedirect()
-                .catch(() => setNotice('Sign-in could not start. Try again.'))
-            }
+            disabled={signingIn}
+            onClick={async () => {
+              setSigningIn(true);
+              setNotice('');
+              try {
+                const signedInUser = await auth.signIn();
+                await hydrateUserSession(signedInUser);
+              } catch {
+                setNotice('Sign-in could not start. Please tap to try again.');
+              } finally {
+                setSigningIn(false);
+              }
+            }}
           >
-            Continue to Stay Fit <ChevronRight size={18} />
+            {signingIn ? 'Opening Stay Fit…' : 'Continue to Stay Fit'}{' '}
+            <ChevronRight size={18} />
           </button>
           <PWAInstallButton variant="auth" />
           <div className="privacy">
@@ -709,7 +747,7 @@ export default function App() {
         <OfflineIndicator />
       </main>
     );
-  const workouts = logs.filter(x => x.kind === 'workout').length;
+  const workouts = logs.filter(x => x && x.kind === 'workout').length;
   const todaySteps = Math.max(0, Math.round(stepsState.byDate[getTodayKey()] || 0));
   const nowDate = new Date();
   const weekStartUtc = new Date(
@@ -718,7 +756,7 @@ export default function App() {
   weekStartUtc.setUTCDate(weekStartUtc.getUTCDate() - ((weekStartUtc.getUTCDay() + 6) % 7));
   const weekStartMs = weekStartUtc.getTime();
   const workoutsThisWeek = logs.filter(x => {
-    if (x.kind !== 'workout') return false;
+    if (!x || x.kind !== 'workout') return false;
     const t = Date.parse(x.date);
     return Number.isFinite(t) && t >= weekStartMs;
   }).length;
@@ -768,8 +806,16 @@ export default function App() {
           </div>
           <PWAInstallButton variant="sidebar" />
           <button
+            type="button"
             className="nav"
-            onClick={() => auth.signOut().then(() => location.reload())}
+            onClick={async () => {
+              await auth.signOut();
+              setMenu(false);
+              setOnboard(false);
+              setPage('overview');
+              setUser(null);
+              setNotice('');
+            }}
           >
             <LogOut size={18} /> Sign out
           </button>
@@ -1406,7 +1452,10 @@ export default function App() {
                         <div>
                           <b>{l.label}</b>
                           <small>
-                            {new Date(l.date).toLocaleDateString()} · {l.kind}
+                            {Number.isFinite(Date.parse(l.date))
+                              ? new Date(l.date).toLocaleDateString()
+                              : String(l.date || '').slice(0, 10)}{' '}
+                            · {l.kind}
                           </small>
                         </div>
                         <strong>{l.value}</strong>
@@ -1876,7 +1925,11 @@ export default function App() {
         onNavigate={next => {
           setPage(next);
           setMenu(false);
-          window.scrollTo({ top: 0, behavior: 'smooth' });
+          try {
+            window.scrollTo({ top: 0, behavior: 'smooth' });
+          } catch {
+            window.scrollTo(0, 0);
+          }
         }}
         onOpenMore={() => setMenu(true)}
       />

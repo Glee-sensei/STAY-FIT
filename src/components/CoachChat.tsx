@@ -26,6 +26,7 @@ import {
   type CoachMemory,
   type CoachNudge,
 } from '../lib/coach-memory';
+import { safeRandomId } from '../lib/safe-id';
 
 export type CoachProfile = {
   name: string;
@@ -433,12 +434,12 @@ export default function CoachChat({
       .map(m => ({ role: m.role, text: m.text }));
 
     const userMsg: ChatMessage = {
-      id: crypto.randomUUID(),
+      id: safeRandomId(),
       role: 'user',
       text,
       timestamp: new Date().toISOString(),
     };
-    const modelMsgId = crypto.randomUUID();
+    const modelMsgId = safeRandomId();
     const assistantPlaceholder: ChatMessage = {
       id: modelMsgId,
       role: 'model',

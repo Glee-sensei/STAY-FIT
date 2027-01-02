@@ -1093,12 +1093,41 @@ if (useViteMiddleware) {
   });
   app.use(vite.middlewares);
 } else {
-  app.use(express.static(distDir));
+  app.use(
+    express.static(distDir, {
+      setHeaders(res, filePath) {
+        const lower = filePath.toLowerCase();
+        if (
+          lower.endsWith('index.html') ||
+          lower.endsWith('sw.js') ||
+          lower.endsWith('registersw.js') ||
+          lower.endsWith('manifest.webmanifest')
+        ) {
+          res.setHeader(
+            'Cache-Control',
+            'no-cache, no-store, must-revalidate'
+          );
+          res.setHeader('Pragma', 'no-cache');
+          res.setHeader('Expires', '0');
+        }
+        if (lower.endsWith('.webmanifest')) {
+          res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+        }
+      },
+    })
+  );
   app.use((req: Request, res: Response) => {
     if (req.path.startsWith('/api/')) {
       res.status(404).json({ error: 'API route not found.' });
       return;
     }
+    if (req.path.startsWith('/assets/')) {
+      res.status(404).type('text/plain').send('Asset not found');
+      return;
+    }
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
     res.sendFile(path.join(distDir, 'index.html'));
   });
 }

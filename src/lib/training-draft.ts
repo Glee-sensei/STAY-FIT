@@ -11,6 +11,30 @@ export interface TrainingDraft {
   updatedAt: string;
 }
 
+export function isValidProgramme(value: unknown): value is WorkoutProgramme {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const p = value as Record<string, unknown>;
+  if (typeof p.id !== 'string' || typeof p.title !== 'string') return false;
+  if (!Array.isArray(p.exercises) || p.exercises.length === 0) return false;
+  if (!Array.isArray(p.progression)) return false;
+
+  return p.exercises.every(ex => {
+    if (!ex || typeof ex !== 'object') return false;
+    const item = ex as Record<string, unknown>;
+    const rx = item.prescriptionByLevel as Record<string, unknown> | undefined;
+    return (
+      typeof item.id === 'string' &&
+      typeof item.name === 'string' &&
+      Array.isArray(item.steps) &&
+      Boolean(rx) &&
+      typeof rx === 'object' &&
+      Boolean(rx?.Beginner) &&
+      Boolean(rx?.Intermediate) &&
+      Boolean(rx?.Advanced)
+    );
+  });
+}
+
 export function loadTrainingDraft(userId: string): TrainingDraft | null {
   try {
     const raw = window.localStorage.getItem(DRAFT_KEY_PREFIX + userId);
@@ -23,16 +47,15 @@ export function loadTrainingDraft(userId: string): TrainingDraft | null {
         : 'Beginner';
     return {
       programmeId: parsed.programmeId,
-      programme:
-        parsed.programme && typeof parsed.programme === 'object'
-          ? parsed.programme
-          : undefined,
+      programme: isValidProgramme(parsed.programme) ? parsed.programme : undefined,
       level,
       completedExercises: Array.isArray(parsed.completedExercises)
         ? parsed.completedExercises.filter((x): x is string => typeof x === 'string')
         : [],
       setsDoneByExercise:
-        parsed.setsDoneByExercise && typeof parsed.setsDoneByExercise === 'object'
+        parsed.setsDoneByExercise &&
+        typeof parsed.setsDoneByExercise === 'object' &&
+        !Array.isArray(parsed.setsDoneByExercise)
           ? parsed.setsDoneByExercise
           : {},
       updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : '',
@@ -49,7 +72,7 @@ export function saveTrainingDraft(userId: string, draft: TrainingDraft): void {
       JSON.stringify({ ...draft, updatedAt: new Date().toISOString() })
     );
   } catch {
-    // Ignore storage quota errors.
+    // Ignore storage quota or Safari privacy-mode errors.
   }
 }
 

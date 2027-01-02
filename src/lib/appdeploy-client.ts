@@ -1,3 +1,5 @@
+import { safeRandomId } from './safe-id';
+
 export interface AppUser {
   userId: string;
   name?: string;
@@ -55,9 +57,45 @@ const WEATHER_LABELS: Record<number, string> = {
   95: 'Thunderstorm',
 };
 
+const memoryStore = new Map<string, string>();
+
+function storageGet(key: string): string | null {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      const value = window.localStorage.getItem(key);
+      if (value !== null) return value;
+    }
+  } catch {
+    // Safari Private Browsing or blocked storage — fall back to memoryStore.
+  }
+  return memoryStore.has(key) ? (memoryStore.get(key) ?? null) : null;
+}
+
+function storageSet(key: string, value: string): void {
+  memoryStore.set(key, value);
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.setItem(key, value);
+    }
+  } catch {
+    // Keep session usable in memory even when Safari blocks localStorage.
+  }
+}
+
+function storageRemove(key: string): void {
+  memoryStore.delete(key);
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.removeItem(key);
+    }
+  } catch {
+    // Ignore storage removal errors.
+  }
+}
+
 function safeGetJSON<T>(key: string, fallback: T): T {
   try {
-    const raw = window.localStorage.getItem(key);
+    const raw = storageGet(key);
     if (!raw) return fallback;
     return JSON.parse(raw) as T;
   } catch {
@@ -67,9 +105,9 @@ function safeGetJSON<T>(key: string, fallback: T): T {
 
 function safeSetJSON(key: string, value: unknown): void {
   try {
-    window.localStorage.setItem(key, JSON.stringify(value));
+    storageSet(key, JSON.stringify(value));
   } catch {
-    // Ignore storage quota or privacy-mode errors.
+    // Ignore serialization errors.
   }
 }
 
@@ -191,15 +229,12 @@ const DEVICE_UID_KEY = 'stayfit_device_uid';
 
 function getOrCreateDeviceUserId(): string {
   try {
-    const existing = window.localStorage.getItem(DEVICE_UID_KEY);
+    const existing = storageGet(DEVICE_UID_KEY);
     if (existing && /^[a-zA-Z0-9_-]{8,64}$/.test(existing)) {
       return existing;
     }
-    const generated =
-      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
-        ? 'u_' + crypto.randomUUID().replace(/-/g, '').slice(0, 20)
-        : 'u_' + Math.random().toString(36).slice(2, 12) + Date.now().toString(36);
-    window.localStorage.setItem(DEVICE_UID_KEY, generated);
+    const generated = safeRandomId('u_').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 24);
+    storageSet(DEVICE_UID_KEY, generated);
     return generated;
   } catch {
     return 'local-user';
@@ -208,10 +243,21 @@ function getOrCreateDeviceUserId(): string {
 
 export const auth = {
   async getUser(): Promise<AppUser | null> {
-    return safeGetJSON<AppUser | null>(SESSION_KEY, null);
+    const candidate = safeGetJSON<unknown>(SESSION_KEY, null);
+    if (
+      isObject(candidate) &&
+      typeof candidate.userId === 'string' &&
+      candidate.userId.trim().length > 0
+    ) {
+      return {
+        userId: candidate.userId,
+        name: typeof candidate.name === 'string' ? candidate.name : undefined,
+      };
+    }
+    return null;
   },
 
-  async signInWithRedirect(): Promise<void> {
+  async signIn(): Promise<AppUser> {
     const savedProfile = safeGetJSON<Record<string, unknown> | null>(
       PROFILE_KEY,
       null
@@ -220,19 +266,20 @@ export const auth = {
       savedProfile && typeof savedProfile.name === 'string'
         ? savedProfile.name
         : '';
-    safeSetJSON(SESSION_KEY, {
+    const sessionUser: AppUser = {
       userId: getOrCreateDeviceUserId(),
       name: existingName,
-    });
-    window.location.reload();
+    };
+    safeSetJSON(SESSION_KEY, sessionUser);
+    return sessionUser;
+  },
+
+  async signInWithRedirect(): Promise<void> {
+    await auth.signIn();
   },
 
   async signOut(): Promise<void> {
-    try {
-      window.localStorage.removeItem(SESSION_KEY);
-    } catch {
-      // Ignore storage errors.
-    }
+    storageRemove(SESSION_KEY);
   },
 };
 

@@ -892,6 +892,7 @@ button:disabled {
     position: fixed;
     left: -260px;
     top: 0;
+    height: 100vh;
     height: 100dvh;
     width: 245px;
     transition: left 0.2s;
@@ -1526,6 +1527,7 @@ button:disabled {
     top: 0;
     bottom: 0;
     width: 255px;
+    height: 100vh;
     height: 100dvh;
     transition: left .22s ease;
     z-index: 30;
@@ -2141,6 +2143,7 @@ textarea {
 }
 .coach-drawer {
   width: min(460px, 100vw);
+  height: 100vh;
   height: 100dvh;
   background: #f4f6f1;
   display: flex;
@@ -2516,6 +2519,7 @@ textarea {
   }
   .coach-drawer {
     width: 100vw;
+    height: 100vh;
     height: 100dvh;
   }
   .coach-drawer-sub {
